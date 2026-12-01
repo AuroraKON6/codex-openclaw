@@ -230,6 +230,11 @@ def cmd_health(args):
 
 
 def cmd_run(args):
+    if getattr(args, "personal", False):
+        from .personal_run import run_personal_cli
+
+        return run_personal_cli(args)
+
     with open(args.input, "r", encoding="utf-8") as f:
         input_data = json.load(f)
 
@@ -711,6 +716,15 @@ def main():
     p_run = sub.add_parser("run", help="Run a research round")
     p_run.add_argument("--input", required=True, help="Input JSON file path")
     p_run.add_argument("--mock", action="store_true", help="Run in mock mode")
+    p_run.add_argument(
+        "--personal",
+        action="store_true",
+        help=(
+            "Personal research path: run the Python backtest directly, "
+            "bypass institutional G1/source-review/external-evidence gates, "
+            "and write runs/<run-id>/. Mock output is marked [MOCK]."
+        ),
+    )
     p_run.add_argument("--runtime", choices=["pi"], default="pi",
                         help="Runtime: pi")
     p_run.add_argument("--request-id", help="Idempotency key for scheduled/automated runs")

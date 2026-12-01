@@ -25,8 +25,12 @@ class DataClient:
         pro: Any | None = None,
         cache_dir: str | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        *,
+        token: str | None = None,
     ):
-        self.token = Config.TUSHARE_TOKEN
+        # None keeps the import-time config. Personal runs pass the value loaded
+        # from the local .env after this module was imported.
+        self.token = Config.TUSHARE_TOKEN if token is None else token
         self._pro = pro
         if self._pro is None and _TUSHARE_INSTALLED and self.token:
             ts.set_token(self.token)
