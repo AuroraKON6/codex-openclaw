@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from quant_agents.__main__ import cmd_health, cmd_run, main
+from quant_agents import personal_run
 from quant_agents.config import Config
 from quant_agents.input_validation import validate_research_input
 from quant_agents.personal_run import (
@@ -26,6 +27,7 @@ from quant_agents.personal_run import (
     _planned_call,
     _print_result,
     _reserve_call_budget,
+    _reserve_planned_call,
     _settle_call_budget,
     _write_ai_summary,
     _write_market_data,
@@ -768,6 +770,183 @@ class PersonalRunCliTests(unittest.TestCase):
             _planned_call(4_000, 0.02, 0.002)
         with self.assertRaises(PersonalRunError):
             _planned_call(4_000, 0.0001, 0.01)
+
+    def test_budget_settlement_is_bound_to_its_reservation_across_midnight(self):
+        class LocalClock:
+            current = datetime(2025, 1, 1, 23, 59, 50)
+
+            @classmethod
+            def now(cls):
+                return cls.current
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            personal_run, "datetime", LocalClock
+        ):
+            path = os.path.join(directory, "budget.json")
+            first = _reserve_planned_call(path, 800, 0.01, 0.01)
+            self.assertGreaterEqual(first["max_output_tokens"], 64)
+            LocalClock.current = datetime(2025, 1, 2, 0, 0, 10)
+            second = _reserve_planned_call(path, 800, 0.01, 0.01)
+            self.assertAlmostEqual(
+                first["reserved_usd"], second["reserved_usd"], places=8
+            )
+
+            settled_a = _settle_call_budget(
+                path,
+                first["reserved_usd"],
+                0.0001,
+                reservation_id=first["reservation_id"],
+            )
+            self.assertEqual(settled_a["date"], "2025-01-01")
+            self.assertAlmostEqual(settled_a["spent_usd"], 0.0001, places=8)
+            snapshot = _budget_snapshot(path)
+            self.assertEqual(snapshot["date"], "2025-01-02")
+            self.assertAlmostEqual(
+                snapshot["reserved_usd"], second["reserved_usd"], places=8
+            )
+            with self.assertRaises(PersonalRunError):
+                _reserve_planned_call(path, 800, 0.01, 0.01)
+
+            settled_b = _settle_call_budget(
+                path,
+                second["reserved_usd"],
+                second["reserved_usd"],
+                reservation_id=second["reservation_id"],
+            )
+            self.assertEqual(settled_b["date"], "2025-01-02")
+            with open(path, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["schema_version"], 3)
+            self.assertAlmostEqual(ledger["daily"]["2025-01-01"], 0.0001, places=8)
+            self.assertAlmostEqual(
+                ledger["daily"]["2025-01-02"], second["reserved_usd"], places=8
+            )
+            self.assertEqual(ledger["reserved_usd"], 0.0)
+            self.assertEqual(ledger["reservations"], {})
+
+    def test_unknown_usage_keeps_only_its_own_reservation_across_days(self):
+        class LocalClock:
+            current = datetime(2025, 1, 1, 23, 59, 50)
+
+            @classmethod
+            def now(cls):
+                return cls.current
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            personal_run, "datetime", LocalClock
+        ):
+            path = os.path.join(directory, "budget.json")
+            first = _reserve_planned_call(path, 800, 0.01, 0.01)
+            LocalClock.current = datetime(2025, 1, 2, 0, 0, 10)
+            settled = _settle_call_budget(
+                path,
+                first["reserved_usd"],
+                None,
+                reservation_id=first["reservation_id"],
+            )
+            self.assertFalse(settled["reconciled"])
+            self.assertEqual(settled["date"], "2025-01-01")
+            snapshot = _budget_snapshot(path)
+            self.assertEqual(snapshot["date"], "2025-01-02")
+            self.assertEqual(snapshot["reserved_usd"], 0.0)
+
+            second = _reserve_planned_call(path, 800, 0.01, 0.01)
+            snapshot = _budget_snapshot(path)
+            self.assertEqual(snapshot["date"], "2025-01-02")
+            self.assertAlmostEqual(
+                snapshot["reserved_usd"], second["reserved_usd"], places=8
+            )
+            with self.assertRaises(PersonalRunError):
+                _reserve_planned_call(path, 800, 0.01, 0.01)
+            with open(path, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertIn(first["reservation_id"], ledger["reservations"])
+            self.assertEqual(
+                ledger["reservations"][first["reservation_id"]]["date"], "2025-01-01"
+            )
+            self.assertIn(second["reservation_id"], ledger["reservations"])
+
+    def test_cross_midnight_holds_survive_concurrent_reservations(self):
+        class LocalClock:
+            current = datetime(2025, 1, 1, 23, 59, 50)
+
+            @classmethod
+            def now(cls):
+                return cls.current
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            personal_run, "datetime", LocalClock
+        ):
+            path = os.path.join(directory, "budget.json")
+            first = _reserve_planned_call(path, 800, 0.01, 0.01)
+            LocalClock.current = datetime(2025, 1, 2, 0, 0, 10)
+            outcomes = []
+            reserved_ids = []
+            barrier = threading.Barrier(2)
+
+            def attempt():
+                barrier.wait()
+                try:
+                    reserved_ids.append(_reserve_call_budget(path, 0.006, 0.01))
+                    outcomes.append("reserved")
+                except PersonalRunError:
+                    outcomes.append("blocked")
+
+            threads = [threading.Thread(target=attempt) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(sorted(outcomes), ["blocked", "reserved"])
+            _settle_call_budget(
+                path,
+                first["reserved_usd"],
+                0.0001,
+                reservation_id=first["reservation_id"],
+            )
+            snapshot = _budget_snapshot(path)
+            self.assertEqual(snapshot["date"], "2025-01-02")
+            self.assertAlmostEqual(snapshot["reserved_usd"], 0.006, places=8)
+            _settle_call_budget(path, 0.006, 0.006, reservation_id=reserved_ids[0])
+            snapshot = _budget_snapshot(path)
+            self.assertAlmostEqual(snapshot["spent_usd"], 0.006, places=8)
+            self.assertEqual(snapshot["reserved_usd"], 0.0)
+
+    def test_legacy_single_pair_ledger_is_read_and_preserved(self):
+        class LocalClock:
+            current = datetime(2025, 1, 1, 12, 0, 0)
+
+            @classmethod
+            def now(cls):
+                return cls.current
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            personal_run, "datetime", LocalClock
+        ):
+            path = os.path.join(directory, "budget.json")
+            with open(path, "w", encoding="utf-8") as file:
+                json.dump(
+                    {
+                        "schema_version": 2,
+                        "date": "2025-01-01",
+                        "spent_usd": 0.002,
+                        "reserved_usd": 0.003,
+                    },
+                    file,
+                )
+            snapshot = _budget_snapshot(path)
+            self.assertEqual(snapshot["spent_usd"], 0.002)
+            self.assertEqual(snapshot["reserved_usd"], 0.003)
+            reservation_id = _reserve_call_budget(path, 0.004, 0.01)
+            _settle_call_budget(
+                path, 0.004, 0.004, reservation_id=reservation_id
+            )
+            with open(path, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["schema_version"], 3)
+            self.assertAlmostEqual(ledger["daily"]["2025-01-01"], 0.006, places=8)
+            self.assertAlmostEqual(ledger["reserved_usd"], 0.003, places=8)
+            self.assertIn("legacy:2025-01-01", ledger["reservations"])
 
     def test_personal_redacts_secrets_before_artifacts_are_written(self):
         token = "fixture-tushare-canary"

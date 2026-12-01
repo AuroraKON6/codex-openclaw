@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -907,13 +908,20 @@ def _write_ai_summary(
 
     maximum_call = float(plan["reserved_usd"])
     request_output_tokens = int(plan["max_output_tokens"])
+    reservation_id = str(plan["reservation_id"])
     base["max_output_tokens"] = request_output_tokens
     base["request_cost_cap_usd"] = maximum_call
+    base["budget_date"] = plan["reservation_date"]
     base["billable_input_tokens"] = plan["input_tokens"]
 
     api_key = os.environ.get("DEEPSEEK_API_KEY") or Config.DEEPSEEK_API_KEY
     if not api_key:
-        _settle_call_budget(budget_path, maximum_call, 0.0)
+        _settle_call_budget(
+            budget_path,
+            maximum_call,
+            0.0,
+            reservation_id=reservation_id,
+        )
         raise PersonalRunError(
             "DEEPSEEK_API_KEY is not set. Add it to the local .env or the process "
             "environment. The Python backtest was kept; no model call was made."
@@ -965,7 +973,12 @@ def _write_ai_summary(
     else:
         report = {"total_tokens": 0, "budget_cost_usd": 0.0}
         actual = None
-    state = _settle_call_budget(budget_path, maximum_call, actual)
+    state = _settle_call_budget(
+        budget_path,
+        maximum_call,
+        actual,
+        reservation_id=reservation_id,
+    )
     parsed = model_result.get("parsed") if isinstance(model_result.get("parsed"), dict) else {}
     summary = str(parsed.get("summary") or model_result.get("result_text") or "").strip()
     challenges = parsed.get("challenges") if isinstance(parsed.get("challenges"), list) else []
@@ -990,6 +1003,7 @@ def _write_ai_summary(
         "overall_risk_level": parsed.get("overall_risk_level"),
         "challenges": [str(item) for item in challenges],
         "summary": summary,
+        "budget_date": state.get("date"),
         "reservation_exceeded": bool(
             actual is not None and actual > maximum_call + 1e-9
         ),
@@ -1524,16 +1538,37 @@ def _with_budget(path: str, mutator: Callable[[], Any]) -> Any:
                 _unlock_ledger(lock)
 
 
+def _budget_today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def _ledger_amount(value: Any, label: str) -> float:
+    try:
+        amount = float(value)
+    except (TypeError, ValueError) as exc:
+        raise PersonalRunError(
+            f"personal daily LLM budget ledger amount {label} is unreadable; "
+            "the model call was refused"
+        ) from exc
+    if not math.isfinite(amount) or amount < 0:
+        raise PersonalRunError(
+            f"personal daily LLM budget ledger amount {label} is not finite; "
+            "the model call was refused"
+        )
+    return amount
+
+
 def _budget_state(path: str) -> dict[str, Any]:
-    today = datetime.now().strftime("%Y-%m-%d")
-    empty = {
-        "schema_version": 2,
-        "date": today,
-        "spent_usd": 0.0,
-        "reserved_usd": 0.0,
-    }
+    today = _budget_today()
     if not os.path.isfile(path):
-        return empty
+        return {
+            "schema_version": 3,
+            "date": today,
+            "spent_usd": 0.0,
+            "reserved_usd": 0.0,
+            "daily": {},
+            "reservations": {},
+        }
     try:
         with open(path, "r", encoding="utf-8") as file:
             payload = json.load(file)
@@ -1541,61 +1576,181 @@ def _budget_state(path: str) -> dict[str, Any]:
         raise PersonalRunError(
             "personal daily LLM budget ledger is unreadable; the model call was refused"
         ) from exc
-    if not isinstance(payload, dict) or payload.get("date") != today:
-        return empty
-    try:
-        spent = float(payload.get("spent_usd", 0.0))
-        reserved = float(payload.get("reserved_usd", 0.0))
-    except (TypeError, ValueError) as exc:
+    if not isinstance(payload, dict):
         raise PersonalRunError(
             "personal daily LLM budget ledger is unreadable; the model call was refused"
-        ) from exc
-    if (
-        not math.isfinite(spent)
-        or not math.isfinite(reserved)
-        or spent < 0
-        or reserved < 0
-    ):
-        raise PersonalRunError(
-            "personal daily LLM budget ledger has a non-finite amount; "
-            "the model call was refused"
         )
+    try:
+        schema_version = int(payload.get("schema_version", 1))
+    except (TypeError, ValueError):
+        schema_version = 1
+    if schema_version >= 3:
+        daily_payload = payload.get("daily") or {}
+        reservations_payload = payload.get("reservations") or {}
+        if not isinstance(daily_payload, dict) or not isinstance(
+            reservations_payload, dict
+        ):
+            raise PersonalRunError(
+                "personal daily LLM budget ledger is unreadable; "
+                "the model call was refused"
+            )
+        daily: dict[str, float] = {}
+        for day, value in daily_payload.items():
+            key = str(day)
+            if not key:
+                raise PersonalRunError(
+                    "personal daily LLM budget ledger has an invalid date; "
+                    "the model call was refused"
+                )
+            daily[key] = _ledger_amount(value, f"daily[{key}]")
+        reservations: dict[str, dict[str, Any]] = {}
+        for reservation_id, item in reservations_payload.items():
+            if not isinstance(item, dict):
+                raise PersonalRunError(
+                    "personal daily LLM budget ledger has an invalid reservation; "
+                    "the model call was refused"
+                )
+            day = str(item.get("date") or "")
+            if not day:
+                raise PersonalRunError(
+                    "personal daily LLM budget ledger has a reservation without a date; "
+                    "the model call was refused"
+                )
+            reservations[str(reservation_id)] = {
+                "date": day,
+                "amount_usd": _ledger_amount(
+                    item.get("amount_usd"), f"reservation[{reservation_id}]"
+                ),
+            }
+    else:
+        # v1/v2 kept a single spent/reserved pair for one date. Preserve a
+        # same-day reservation as an identified legacy record so a later
+        # settlement cannot release a different call's hold.
+        spent = _ledger_amount(payload.get("spent_usd", 0.0), "spent_usd")
+        reserved = _ledger_amount(payload.get("reserved_usd", 0.0), "reserved_usd")
+        ledger_date = str(payload.get("date") or today)
+        daily = {ledger_date: spent} if spent else {}
+        reservations = {}
+        if ledger_date == today and reserved > 0:
+            reservations[f"legacy:{today}"] = {
+                "date": today,
+                "amount_usd": reserved,
+            }
+    today_spent = round(float(daily.get(today, 0.0)), 8)
+    today_reserved = round(
+        sum(
+            float(item["amount_usd"])
+            for item in reservations.values()
+            if item["date"] == today
+        ),
+        8,
+    )
     return {
-        "schema_version": 2,
+        "schema_version": 3,
         "date": today,
-        "spent_usd": spent,
-        "reserved_usd": reserved,
+        "spent_usd": today_spent,
+        "reserved_usd": today_reserved,
+        "daily": daily,
+        "reservations": reservations,
     }
 
 
 def _store_budget(path: str, state: dict[str, Any]) -> None:
-    spent = float(state["spent_usd"])
-    reserved = float(state["reserved_usd"])
-    if (
-        not math.isfinite(spent)
-        or not math.isfinite(reserved)
-        or spent < 0
-        or reserved < 0
-    ):
-        raise PersonalRunError(
-            "personal daily LLM budget ledger amount is not finite; "
-            "the model call was refused"
-        )
+    today = str(state.get("date") or _budget_today())
+    daily_payload = state.get("daily") or {}
+    reservations_payload = state.get("reservations") or {}
+    daily: dict[str, float] = {}
+    for day, value in daily_payload.items():
+        key = str(day)
+        daily[key] = round(_ledger_amount(value, f"daily[{key}]"), 8)
+    reservations: dict[str, dict[str, Any]] = {}
+    for reservation_id, item in reservations_payload.items():
+        if not isinstance(item, dict):
+            raise PersonalRunError(
+                "personal daily LLM budget ledger has an invalid reservation; "
+                "the model call was refused"
+            )
+        key = str(reservation_id)
+        day = str(item.get("date") or "")
+        if not day:
+            raise PersonalRunError(
+                "personal daily LLM budget ledger has a reservation without a date; "
+                "the model call was refused"
+            )
+        reservations[key] = {
+            "date": day,
+            "amount_usd": round(
+                _ledger_amount(item.get("amount_usd"), f"reservation[{key}]"), 8
+            ),
+        }
+    today_spent = round(float(daily.get(today, 0.0)), 8)
+    today_reserved = round(
+        sum(
+            float(item["amount_usd"])
+            for item in reservations.values()
+            if item["date"] == today
+        ),
+        8,
+    )
     write_json_atomic(
         path,
         {
-            "schema_version": 2,
-            "date": state["date"],
-            "spent_usd": round(spent, 8),
-            "reserved_usd": round(reserved, 8),
+            "schema_version": 3,
+            "date": today,
+            "spent_usd": today_spent,
+            "reserved_usd": today_reserved,
+            "daily": daily,
+            "reservations": reservations,
         },
     )
 
 
-def _budget_snapshot(path: str) -> dict[str, float]:
-    def read() -> dict[str, float]:
+def _add_reservation(state: dict[str, Any], amount: float) -> str:
+    reservation_id = uuid.uuid4().hex
+    state["reservations"][reservation_id] = {
+        "date": state["date"],
+        "amount_usd": round(float(amount), 8),
+    }
+    return reservation_id
+
+
+def _match_reservation(
+    state: dict[str, Any],
+    amount: float,
+    reservation_id: str | None,
+) -> tuple[str, dict[str, Any]]:
+    reservations = state["reservations"]
+    if reservation_id is not None:
+        key = str(reservation_id)
+        reservation = reservations.get(key)
+        if reservation is None:
+            raise PersonalRunError(
+                "personal LLM reservation was not found; the charge was not settled"
+            )
+        if abs(float(reservation["amount_usd"]) - amount) > 1e-9:
+            raise PersonalRunError(
+                "personal LLM reservation amount does not match; "
+                "the charge was not settled"
+            )
+        return key, reservation
+    candidates = [
+        (key, item)
+        for key, item in reservations.items()
+        if abs(float(item["amount_usd"]) - amount) <= 1e-9
+    ]
+    if not candidates:
+        raise PersonalRunError(
+            "no matching personal LLM reservation; the charge was not settled"
+        )
+    candidates.sort(key=lambda pair: (pair[1]["date"], pair[0]))
+    return candidates[0]
+
+
+def _budget_snapshot(path: str) -> dict[str, Any]:
+    def read() -> dict[str, Any]:
         state = _budget_state(path)
         return {
+            "date": state["date"],
             "spent_usd": round(float(state["spent_usd"]), 8),
             "reserved_usd": round(float(state["reserved_usd"]), 8),
         }
@@ -1603,8 +1758,12 @@ def _budget_snapshot(path: str) -> dict[str, float]:
     return _with_budget(path, read)
 
 
-def _reserve_call_budget(path: str, maximum_cost: float, limit: float) -> float:
-    """Hold the maximum cost of one call, or refuse before the call is sent."""
+def _reserve_call_budget(path: str, maximum_cost: float, limit: float) -> str:
+    """Hold the maximum cost of one call, or refuse before the call is sent.
+
+    Returns the reservation id. Settlement must name that id (or, for legacy
+    callers, the amount) so one call's hold can never release another's.
+    """
     maximum = float(maximum_cost)
     daily_limit = float(limit)
     if (
@@ -1618,7 +1777,7 @@ def _reserve_call_budget(path: str, maximum_cost: float, limit: float) -> float:
             "the model call was refused"
         )
 
-    def mutate() -> float:
+    def mutate() -> str:
         state = _budget_state(path)
         spent = float(state["spent_usd"])
         reserved = float(state["reserved_usd"])
@@ -1632,9 +1791,9 @@ def _reserve_call_budget(path: str, maximum_cost: float, limit: float) -> float:
                 "The Python backtest was kept; the model was not called.",
                 spent_usd=round(spent, 8),
             )
-        state["reserved_usd"] = round(reserved + maximum, 8)
+        reservation_id = _add_reservation(state, maximum)
         _store_budget(path, state)
-        return round(spent, 8)
+        return reservation_id
 
     return _with_budget(path, mutate)
 
@@ -1649,7 +1808,8 @@ def _reserve_planned_call(
 
     The output cap is derived from the balance that remains at reservation
     time, so the request limit and the ledger cannot drift apart. A refusal
-    happens before any provider request.
+    happens before any provider request. The returned reservation id and date
+    bind the later settlement to this call and this accounting day.
     """
     daily_limit = float(limit)
     if not math.isfinite(daily_limit) or daily_limit <= 0:
@@ -1668,10 +1828,12 @@ def _reserve_planned_call(
         except PersonalRunError as exc:
             exc.spent_usd = round(spent, 8)
             raise
-        state["reserved_usd"] = round(reserved + float(plan["reserved_usd"]), 8)
+        reservation_id = _add_reservation(state, float(plan["reserved_usd"]))
         _store_budget(path, state)
         return {
             **plan,
+            "reservation_id": reservation_id,
+            "reservation_date": state["date"],
             "spent_usd": round(spent, 8),
             "remaining_usd": round(remaining, 8),
         }
@@ -1683,13 +1845,17 @@ def _settle_call_budget(
     path: str,
     reserved_amount: float,
     actual: float | None,
+    reservation_id: str | None = None,
 ) -> dict[str, Any]:
-    """Replace a reservation with a known charge. Keep it when the charge is unknown.
+    """Replace one reservation with a known charge; keep it when unknown.
 
-    A known charge is always recorded, even when it exceeds the reservation or
-    the daily limit: the provider already billed it. The caller turns a daily
-    breach into a failed run. An unknown charge keeps the reservation held so a
-    retry cannot spend that headroom again.
+    A known charge is always recorded even when it exceeds the reservation or
+    the daily limit: the provider already billed it. The charge is booked to
+    the reservation's accounting date, never to whatever date happens to be
+    current. An unknown charge keeps that reservation held so a retry cannot
+    spend the headroom again. Passing reservation_id is the normal path; the
+    amount-only fallback exists for older callers and picks the oldest matching
+    reservation.
     """
     reserved = float(reserved_amount)
     if not math.isfinite(reserved) or reserved < 0:
@@ -1704,23 +1870,34 @@ def _settle_call_budget(
 
     def mutate() -> dict[str, Any]:
         state = _budget_state(path)
-        held = float(state["reserved_usd"])
-        released = min(held, reserved)
-        state["reserved_usd"] = round(held - released, 8)
+        key, reservation = _match_reservation(state, reserved, reservation_id)
+        reservation_date = str(reservation["date"])
         if amount is None:
-            state["reserved_usd"] = round(state["reserved_usd"] + released, 8)
             reconciled = False
             within_reservation = None
         else:
-            # A known provider charge is recorded even when it exceeds the
-            # amount reserved up front. An unknown charge keeps the reservation.
-            state["spent_usd"] = round(float(state["spent_usd"]) + amount, 8)
+            state["reservations"].pop(key, None)
+            daily = state["daily"]
+            daily[reservation_date] = round(
+                float(daily.get(reservation_date, 0.0)) + amount, 8
+            )
             reconciled = True
-            within_reservation = amount <= reserved + 1e-9
+            within_reservation = amount <= float(reservation["amount_usd"]) + 1e-9
         _store_budget(path, state)
+        day_spent = round(float(state["daily"].get(reservation_date, 0.0)), 8)
+        day_reserved = round(
+            sum(
+                float(item["amount_usd"])
+                for item in state["reservations"].values()
+                if item["date"] == reservation_date
+            ),
+            8,
+        )
         return {
-            "spent_usd": round(float(state["spent_usd"]), 8),
-            "reserved_usd": round(float(state["reserved_usd"]), 8),
+            "reservation_id": key,
+            "date": reservation_date,
+            "spent_usd": day_spent,
+            "reserved_usd": day_reserved,
             "reconciled": reconciled,
             "within_reservation": within_reservation,
         }
