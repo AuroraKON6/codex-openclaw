@@ -11,7 +11,17 @@ from unittest.mock import patch
 
 from quant_agents.__main__ import cmd_health, cmd_run, main
 from quant_agents.config import Config
-from quant_agents.personal_run import _build_mock_dataset, run_personal
+from quant_agents.input_validation import validate_research_input
+from quant_agents.personal_run import (
+    PersonalRunError,
+    _build_mock_dataset,
+    _enforce_data_gates,
+    _reserve_call_budget,
+    _write_ai_summary,
+    _write_market_data,
+    run_personal,
+    validate_personal_research_input,
+)
 
 
 class CliHealthTests(unittest.TestCase):
@@ -522,6 +532,232 @@ class PersonalRunCliTests(unittest.TestCase):
             self.assertEqual(summary["timeout_seconds"], 45)
             self.assertEqual(summary["daily_budget_usd"], 2.0)
             self.assertNotIn("sk-test-not-a-real-key", json.dumps(summary))
+
+    def test_personal_budget_is_reserved_before_the_call_and_settled_after(self):
+        with tempfile.TemporaryDirectory() as directory:
+            blocked = os.path.join(directory, "blocked.json")
+            with open(blocked, "w", encoding="utf-8") as file:
+                json.dump(
+                    {"date": datetime.now().strftime("%Y-%m-%d"), "spent_usd": 1.9},
+                    file,
+                )
+            calls = []
+
+            def caller(*_args):
+                calls.append(True)
+                return {"ok": True, "usage": {"cost": {"total": 0.3}}}
+
+            with patch.dict(os.environ, {"MAX_LLM_COST_USD_PER_RUN": "2"}):
+                with self.assertRaises(PersonalRunError) as raised:
+                    _write_ai_summary(
+                        directory,
+                        {},
+                        {},
+                        mock=False,
+                        budget_path=blocked,
+                        ai_caller=caller,
+                        secrets=[],
+                    )
+            self.assertIn("daily LLM budget exhausted", str(raised.exception))
+            self.assertEqual(calls, [])
+            summary = _read_json(directory, "ai_risk_summary.json")
+            self.assertEqual(summary["status"], "budget_exceeded")
+            self.assertFalse(summary["model_called"])
+            self.assertEqual(summary["usage"]["daily_spent_usd"], 1.9)
+            with open(blocked, encoding="utf-8") as file:
+                self.assertEqual(json.load(file)["spent_usd"], 1.9)
+
+            failed = os.path.join(directory, "failed.json")
+            with patch.dict(
+                os.environ,
+                {"MAX_LLM_COST_USD_PER_RUN": "2", "DEEPSEEK_API_KEY": "sk-test-key"},
+            ):
+                with self.assertRaises(PersonalRunError):
+                    _write_ai_summary(
+                        directory,
+                        {},
+                        {},
+                        mock=False,
+                        budget_path=failed,
+                        ai_caller=lambda *_args: {
+                            "ok": False,
+                            "error": "bad response",
+                            "usage": {"cost": {"total": 0.3}},
+                        },
+                        secrets=[],
+                    )
+            with open(failed, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["spent_usd"], 0.3)
+            self.assertEqual(ledger["reserved_usd"], 0.0)
+
+            held = os.path.join(directory, "held.json")
+
+            def explode(*_args):
+                raise TimeoutError("model timed out")
+
+            with patch.dict(
+                os.environ,
+                {"MAX_LLM_COST_USD_PER_RUN": "2", "DEEPSEEK_API_KEY": "sk-test-key"},
+            ):
+                with self.assertRaises(PersonalRunError) as raised:
+                    _write_ai_summary(
+                        directory,
+                        {},
+                        {},
+                        mock=False,
+                        budget_path=held,
+                        ai_caller=explode,
+                        secrets=[],
+                    )
+            self.assertIn("reserved daily budget was kept", str(raised.exception))
+            with open(held, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["spent_usd"], 0.0)
+            self.assertEqual(ledger["reserved_usd"], 2.0)
+            with self.assertRaises(PersonalRunError):
+                _reserve_call_budget(held, 2.0, 2.0)
+
+    def test_personal_redacts_secrets_before_artifacts_are_written(self):
+        token = "fixture-tushare-canary"
+        api_key = "fixture-deepseek-canary"
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            dataset = _build_mock_dataset(json.load(file))
+        dataset["request_log"] = [
+            {"endpoint": "daily_basic", "rows": 0, "error": token}
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            budget = os.path.join(directory, "budget.json")
+            with patch.dict(
+                os.environ,
+                {
+                    "TUSHARE_TOKEN": token,
+                    "DEEPSEEK_API_KEY": api_key,
+                    "MAX_LLM_COST_USD_PER_RUN": "2",
+                },
+            ), patch.object(Config, "TUSHARE_TOKEN", token), patch.object(
+                Config, "DEEPSEEK_API_KEY", api_key
+            ):
+                _write_market_data(directory, dataset, False, [token, api_key])
+                _write_ai_summary(
+                    directory,
+                    {},
+                    {},
+                    mock=False,
+                    budget_path=budget,
+                    ai_caller=lambda *_args: {
+                        "ok": True,
+                        "parsed": {"summary": api_key, "challenges": [token]},
+                        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                    },
+                    secrets=[token, api_key],
+                )
+            requests = _read_json(os.path.join(directory, "market_data"), "data_requests.json")
+            summary = _read_json(directory, "ai_risk_summary.json")
+            self.assertNotIn(token, json.dumps(requests))
+            stored = json.dumps(summary)
+            self.assertNotIn(api_key, stored)
+            self.assertNotIn(token, stored)
+            self.assertIn("[REDACTED]", stored)
+
+    def test_critical_market_failures_stop_before_metrics_and_ai(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            strategy = json.load(file)
+            dataset = _build_mock_dataset(strategy)
+        dataset["suspensions"] = []
+        _enforce_data_gates(dataset, strategy)
+        self.assertTrue(dataset["suspension_source_present"])
+
+        dataset["adjustment_factors"] = []
+        dataset["request_log"] = [
+            {"endpoint": endpoint, "rows": 0, "error": "test provider refused request"}
+            for endpoint in ("adj_factor", "suspend_d")
+        ]
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "quant_agents.personal_run._load_real_dataset", return_value=dataset
+            ):
+                result = run_personal(
+                    input_path=example,
+                    mock=False,
+                    runs_root=directory,
+                    env_paths=[],
+                    load_env=False,
+                    ai_caller=lambda *_args: calls.append(True),
+                )
+        self.assertEqual(result["exit_code"], 2)
+        self.assertIsNone(result["diagnostics"]["metrics"].get("trade_count"))
+        self.assertIn("adj_factor", result["error"])
+        self.assertIn("suspend_d", result["error"])
+        self.assertEqual(calls, [])
+        self.assertFalse(os.path.exists(os.path.join(result["run_dir"], "nav.json")))
+
+    def test_personal_entry_skips_two_institutional_blocks_only(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            original = json.load(file)
+        reviewed = json.loads(json.dumps(original))
+        reviewed["governance"]["human_review_required"] = False
+        with self.assertRaises(ValueError):
+            validate_research_input(reviewed)
+        validate_personal_research_input(reviewed)
+        searched = json.loads(json.dumps(original))
+        searched["validation_controls"]["parameter_search_count"] = 1
+        with self.assertRaises(ValueError):
+            validate_research_input(searched)
+        validate_personal_research_input(searched)
+
+        with tempfile.TemporaryDirectory() as directory:
+            for name, payload in (("review", reviewed), ("search", searched)):
+                path = os.path.join(directory, name + ".json")
+                with open(path, "w", encoding="utf-8") as file:
+                    json.dump(payload, file)
+                result = run_personal(
+                    input_path=path,
+                    mock=True,
+                    runs_root=os.path.join(directory, name),
+                    env_paths=[],
+                    load_env=False,
+                )
+                self.assertEqual(result["exit_code"], 0, result["error"])
+                self.assertEqual(result["error"], "")
+
+    def test_unreadable_env_file_is_recorded_in_run_diagnostics(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            env_file = os.path.join(directory, "bad.env")
+            with open(env_file, "wb") as file:
+                file.write(b"\xff")
+            result = run_personal(
+                input_path=example,
+                mock=False,
+                runs_root=os.path.join(directory, "runs"),
+                env_paths=[env_file],
+                load_env=True,
+            )
+            diagnostics = os.path.join(result["run_dir"], "diagnostics.json")
+            self.assertEqual(result["exit_code"], 2)
+            self.assertIn("invalid UTF-8", result["error"])
+            self.assertTrue(os.path.isfile(diagnostics))
+            with open(diagnostics, encoding="utf-8") as file:
+                payload = json.load(file)
+            self.assertEqual(payload["stage"], "environment")
+            self.assertIn("invalid UTF-8", payload["error"])
 
     def test_personal_cli_mock_entrypoint(self):
         example = os.path.join(

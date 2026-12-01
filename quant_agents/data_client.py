@@ -19,6 +19,15 @@ except ImportError:
     ts = None
 
 
+def _explicit_pro_client(token: str) -> Any:
+    """Build a Pro client that stores the token only on the instance."""
+    if ts is None:
+        raise RuntimeError("tushare is not installed")
+    from tushare.pro.client import DataApi
+
+    return DataApi(token=token, timeout=30)
+
+
 class DataClient:
     def __init__(
         self,
@@ -28,13 +37,14 @@ class DataClient:
         *,
         token: str | None = None,
     ):
-        # None keeps the import-time config. Personal runs pass the value loaded
-        # from the local .env after this module was imported.
+        # None keeps the import-time config. Callers that already hold a token
+        # pass it here. DataApi keeps that value on the instance. ts.set_token
+        # and an empty pro_api() call persist or reload ~/tk.csv, so neither
+        # is used.
         self.token = Config.TUSHARE_TOKEN if token is None else token
         self._pro = pro
         if self._pro is None and _TUSHARE_INSTALLED and self.token:
-            ts.set_token(self.token)
-            self._pro = ts.pro_api()
+            self._pro = _explicit_pro_client(self.token)
         self.cache_dir = os.path.abspath(cache_dir or Config.TUSHARE_CACHE_DIR)
         self.sleep_fn = sleep_fn
         self.errors: list[str] = []

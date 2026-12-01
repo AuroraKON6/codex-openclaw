@@ -1,10 +1,14 @@
 import json
 import os
+import sys
 import tempfile
+import types
 import unittest
+from unittest.mock import patch
 
 from quant_agents.config import Config
 from quant_agents.data_client import DataClient
+from quant_agents import data_client
 
 
 class FakeFrame:
@@ -67,6 +71,40 @@ class DataClientTests(unittest.TestCase):
             Config.TUSHARE_MAX_RETRIES = old_retries
             Config.TUSHARE_RETRY_BASE_SECONDS = old_delay
             Config.TUSHARE_CACHE_TTL_HOURS = old_ttl
+
+    def test_explicit_token_does_not_call_set_token(self):
+        calls = {}
+
+        class ExplicitApi:
+            def __init__(self, token, timeout=30):
+                calls["init"] = (token, timeout)
+
+        client_mod = types.ModuleType("tushare.pro.client")
+        client_mod.DataApi = ExplicitApi
+        pro_mod = types.ModuleType("tushare.pro")
+        pro_mod.client = client_mod
+        tushare_mod = types.ModuleType("tushare")
+
+        def set_token(token):
+            calls["set_token"] = token
+
+        tushare_mod.set_token = set_token
+        tushare_mod.pro_api = lambda *_args, **_kwargs: calls.setdefault("pro_api", True)
+        with patch.object(data_client, "_TUSHARE_INSTALLED", True), patch.object(
+            data_client, "ts", tushare_mod
+        ), patch.dict(
+            sys.modules,
+            {
+                "tushare": tushare_mod,
+                "tushare.pro": pro_mod,
+                "tushare.pro.client": client_mod,
+            },
+        ):
+            client = DataClient(token="explicit-token-value")
+        self.assertEqual(calls["init"], ("explicit-token-value", 30))
+        self.assertNotIn("set_token", calls)
+        self.assertNotIn("pro_api", calls)
+        self.assertIsInstance(client._pro, ExplicitApi)
 
 
 if __name__ == "__main__":

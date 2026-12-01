@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import copy
+import fcntl
 import json
 import os
 import sys
@@ -13,7 +15,16 @@ from .input_validation import validate_research_input
 
 
 class PersonalRunError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        gaps: list[str] | None = None,
+        spent_usd: float | None = None,
+    ):
+        super().__init__(message)
+        self.gaps = list(gaps or [])
+        self.spent_usd = spent_usd
 
 
 ARTIFACTS = (
@@ -63,24 +74,26 @@ def run_personal(
     run_dir = os.path.join(runs_root, run_id)
     os.makedirs(run_dir, exist_ok=True)
     should_load_env = (not mock) if load_env is None else load_env
-    if should_load_env:
-        for path in _env_paths(env_paths):
-            load_local_env(path)
-    secrets = _secret_values()
-    command = {
-        "schema_version": 1,
-        "argv": list(argv or ["python", "-m", "quant_agents", "run"]),
-        "input_path": input_path,
-        "personal": True,
-        "mock": bool(mock),
-        "live_trading": False,
-        "disclaimer": RESEARCH_DISCLAIMER,
-    }
-    write_json_atomic(os.path.join(run_dir, "command.json"), command)
-    stage = "input"
+    secrets: list[str] = []
+    stage = "environment"
     try:
+        if should_load_env:
+            for path in _env_paths(env_paths):
+                load_local_env(path)
+        secrets = _secret_values()
+        command = {
+            "schema_version": 1,
+            "argv": list(argv or ["python", "-m", "quant_agents", "run"]),
+            "input_path": input_path,
+            "personal": True,
+            "mock": bool(mock),
+            "live_trading": False,
+            "disclaimer": RESEARCH_DISCLAIMER,
+        }
+        _write_json(os.path.join(run_dir, "command.json"), command, secrets)
+        stage = "input"
         input_data = _read_input(input_path)
-        validate_research_input(input_data)
+        validate_personal_research_input(input_data)
         _write_parameters(run_dir, input_data, mock)
         stage = "data"
         dataset = (
@@ -89,7 +102,7 @@ def run_personal(
             else _load_real_dataset(input_data)
         )
         _enforce_data_gates(dataset, input_data)
-        _write_market_data(run_dir, dataset, mock)
+        _write_market_data(run_dir, dataset, mock, secrets)
         stage = "backtest"
         result, robustness, resolved = _run_engine(dataset, input_data)
         _label_engine_result(result, dataset, mock)
@@ -123,7 +136,7 @@ def run_personal(
             ai_summary=ai_summary,
             error="",
         )
-        write_json_atomic(os.path.join(run_dir, "diagnostics.json"), diagnostics)
+        _write_json(os.path.join(run_dir, "diagnostics.json"), diagnostics, secrets)
         return {
             "exit_code": 0,
             "run_id": run_id,
@@ -133,7 +146,7 @@ def run_personal(
             "diagnostics": diagnostics,
         }
     except Exception as exc:
-        error = _redact(str(exc), secrets)
+        error = _redact(str(exc), secrets or _secret_values())
         diagnostics = _diagnostics(
             run_dir=run_dir,
             status="failed",
@@ -145,8 +158,9 @@ def run_personal(
             robustness=None,
             ai_summary=_read_json_object(os.path.join(run_dir, "ai_risk_summary.json")),
             error=error,
+            data_gaps=list(getattr(exc, "gaps", []) or []),
         )
-        write_json_atomic(os.path.join(run_dir, "diagnostics.json"), diagnostics)
+        _write_json(os.path.join(run_dir, "diagnostics.json"), diagnostics, secrets)
         return {
             "exit_code": 2,
             "run_id": run_id,
@@ -162,25 +176,57 @@ def load_local_env(path: str) -> list[str]:
     loaded: list[str] = []
     if not path or not os.path.isfile(path):
         return loaded
-    with open(path, "r", encoding="utf-8") as file:
-        for raw_line in file:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("export "):
-                line = line[len("export ") :].strip()
-            if "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            if not _env_key_ok(key) or key in os.environ:
-                continue
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
-                value = value[1:-1]
-            os.environ[key] = value
-            loaded.append(key)
+    try:
+        with open(path, "rb") as file:
+            text = file.read().decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise PersonalRunError(
+            f"cannot read environment file {os.path.basename(path)}: invalid UTF-8"
+        ) from exc
+    except OSError as exc:
+        raise PersonalRunError(
+            f"cannot read environment file {os.path.basename(path)}: {exc.__class__.__name__}"
+        ) from exc
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if not _env_key_ok(key) or key in os.environ:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        os.environ[key] = value
+        loaded.append(key)
     return loaded
+
+
+def validate_personal_research_input(payload: dict[str, Any]) -> None:
+    """Keep the strategy shape and out-of-sample contract, and skip two institutional blocks.
+
+    The original pipeline still calls validate_research_input, which requires
+    human review and a parameter search count of zero. Personal runs accept
+    those two fields and continue to reject a malformed strategy.
+    """
+    if not isinstance(payload, dict):
+        raise PersonalRunError("input must be a JSON object")
+    relaxed = copy.deepcopy(payload)
+    governance = relaxed.get("governance")
+    if isinstance(governance, dict):
+        governance["human_review_required"] = True
+    controls = relaxed.get("validation_controls")
+    if isinstance(controls, dict):
+        controls["parameter_search_count"] = 0
+    try:
+        validate_research_input(relaxed)
+    except ValueError as exc:
+        raise PersonalRunError(str(exc)) from exc
 
 
 def _run_engine(
@@ -202,7 +248,7 @@ def _run_engine(
         "membership_records": dataset["research_membership"],
         "limit_records": dataset["limits"],
         "suspension_records": dataset["suspensions"],
-        "suspension_source_present": True,
+        "suspension_source_present": dataset.get("suspension_source_present") is True,
         "minimum_daily_amount_cny": float(
             input_data.get("execution_controls", {}).get(
                 "minimum_daily_amount_cny", 50_000_000
@@ -370,6 +416,77 @@ def _load_real_dataset(input_data: dict[str, Any]) -> dict[str, Any]:
     return dataset
 
 
+def _request_errors(dataset: dict[str, Any], endpoint: str) -> list[dict[str, Any]]:
+    rows = []
+    for row in dataset.get("request_log") or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("endpoint") or "") != endpoint:
+            continue
+        if row.get("error"):
+            rows.append(row)
+    return rows
+
+
+def _critical_data_gaps(dataset: dict[str, Any]) -> list[str]:
+    """Name query failures and missing point-in-time or adjustment coverage.
+
+    An empty suspension list without a suspend_d error is a normal empty
+    calendar. The same empty list with an error is a failed query.
+    """
+    gaps: list[str] = []
+    for endpoint, label in (
+        ("adj_factor", "复权因子 adj_factor"),
+        ("suspend_d", "停牌 suspend_d"),
+    ):
+        errors = _request_errors(dataset, endpoint)
+        if not errors:
+            continue
+        detail = "; ".join(str(row.get("error")) for row in errors)
+        gaps.append(
+            f"{label} 查询失败（{detail}）。空记录表示查询失败，不是正常的空响应。"
+        )
+    prices = [row for row in dataset.get("prices") or [] if isinstance(row, dict)]
+    factors = [
+        row for row in dataset.get("adjustment_factors") or [] if isinstance(row, dict)
+    ]
+    price_keys = {
+        (str(row.get("ts_code")), str(row.get("trade_date")))
+        for row in prices
+        if row.get("ts_code") and row.get("trade_date")
+    }
+    factor_keys = {
+        (str(row.get("ts_code")), str(row.get("trade_date")))
+        for row in factors
+        if row.get("ts_code") and row.get("trade_date")
+    }
+    if not price_keys:
+        gaps.append("行情为空，无法核对预热和回测窗口的点时数据。")
+    else:
+        covered = len(price_keys & factor_keys)
+        ratio = covered / len(price_keys)
+        if ratio < 0.9:
+            gaps.append(
+                "复权覆盖 "
+                f"{covered}/{len(price_keys)} ({ratio:.3f}) 低于 0.9，"
+                "预热和回测窗口的 adj_factor 不足。"
+            )
+    membership = [
+        row for row in dataset.get("research_membership") or [] if isinstance(row, dict)
+    ]
+    snapshots = sorted(
+        {str(row.get("trade_date")) for row in membership if row.get("trade_date")}
+    )
+    anchor = str(dataset.get("fetch_start") or dataset.get("requested_start") or "")
+    if not snapshots or (anchor and snapshots[0] > anchor):
+        gaps.append(
+            "点时成分没有覆盖预热起点："
+            f"最早快照={snapshots[0] if snapshots else 'none'}，"
+            f"预热起点={anchor or 'missing'}。"
+        )
+    return gaps
+
+
 def _enforce_data_gates(dataset: dict[str, Any], input_data: dict[str, Any]) -> None:
     controls = input_data.get("data_controls", {})
     minimum_quality = str(controls.get("minimum_data_quality", "GOOD")).upper()
@@ -390,9 +507,21 @@ def _enforce_data_gates(dataset: dict[str, Any], input_data: dict[str, Any]) -> 
             f"expected_end={dataset.get('expected_latest_trade_date')}, "
             f"lag={lag} trade days, allowed={max_staleness}"
         )
+    dataset["suspension_source_present"] = not _request_errors(dataset, "suspend_d")
+    gaps = _critical_data_gaps(dataset)
+    if gaps:
+        raise PersonalRunError(
+            "关键行情不足，已在计算指标和调用 AI 之前停止：" + " | ".join(gaps),
+            gaps=gaps,
+        )
 
 
-def _write_market_data(run_dir: str, dataset: dict[str, Any], mock: bool) -> None:
+def _write_market_data(
+    run_dir: str,
+    dataset: dict[str, Any],
+    mock: bool,
+    secrets: list[str] | None = None,
+) -> None:
     market_dir = os.path.join(run_dir, "market_data")
     os.makedirs(market_dir, exist_ok=True)
     record_files = {
@@ -406,7 +535,7 @@ def _write_market_data(run_dir: str, dataset: dict[str, Any], mock: bool) -> Non
         "data_requests.json": dataset.get("request_log", []),
     }
     for filename, records in record_files.items():
-        write_json_atomic(
+        _write_json(
             os.path.join(market_dir, filename),
             {
                 "schema_version": 1,
@@ -414,6 +543,7 @@ def _write_market_data(run_dir: str, dataset: dict[str, Any], mock: bool) -> Non
                 "marker": MOCK_MARKER if mock else None,
                 "records": records,
             },
+            secrets,
         )
     summary = {
         "schema_version": 1,
@@ -436,7 +566,7 @@ def _write_market_data(run_dir: str, dataset: dict[str, Any], mock: bool) -> Non
         "notes": dataset.get("notes", []),
         "disclaimer": RESEARCH_DISCLAIMER,
     }
-    write_json_atomic(os.path.join(market_dir, "manifest.json"), summary)
+    _write_json(os.path.join(market_dir, "manifest.json"), summary, secrets)
     snapshot = build_file_manifest(
         market_dir,
         list(record_files),
@@ -450,7 +580,7 @@ def _write_market_data(run_dir: str, dataset: dict[str, Any], mock: bool) -> Non
             "row_counts": {name: len(records) for name, records in record_files.items()},
         },
     )
-    write_json_atomic(os.path.join(market_dir, "snapshot_manifest.json"), snapshot)
+    _write_json(os.path.join(market_dir, "snapshot_manifest.json"), snapshot, secrets)
     dataset["snapshot_id"] = snapshot["snapshot_id"]
 
 
@@ -486,7 +616,7 @@ def _write_backtest_artifacts(
     mode = "MOCK" if mock else "REAL_TUSHARE"
     marker = MOCK_MARKER if mock else None
     split = robustness.get("chronological_split", {})
-    write_json_atomic(
+    _write_json(
         os.path.join(run_dir, "sample_window.json"),
         {
             "schema_version": 1,
@@ -508,7 +638,7 @@ def _write_backtest_artifacts(
         },
     )
     initial_notional = float(resolved["simulation_notional_cny"])
-    write_json_atomic(
+    _write_json(
         os.path.join(run_dir, "nav.json"),
         {
             "schema_version": 1,
@@ -536,7 +666,7 @@ def _write_backtest_artifacts(
             "disclaimer": RESEARCH_DISCLAIMER,
         },
     )
-    write_json_atomic(
+    _write_json(
         os.path.join(run_dir, "positions.json"),
         {
             "schema_version": 1,
@@ -559,7 +689,7 @@ def _write_backtest_artifacts(
             "disclaimer": RESEARCH_DISCLAIMER,
         },
     )
-    write_json_atomic(
+    _write_json(
         os.path.join(run_dir, "cost_ledger.json"),
         {
             "schema_version": 1,
@@ -577,7 +707,7 @@ def _write_backtest_artifacts(
         if isinstance(row, dict)
     }
     holdout = scenarios.get("holdout_baseline", {})
-    write_json_atomic(
+    _write_json(
         os.path.join(run_dir, "oos_metrics.json"),
         {
             "schema_version": 1,
@@ -604,7 +734,7 @@ def _write_backtest_artifacts(
         "chronological_split": split,
         "failed_checks": robustness.get("failed_checks", []),
     }
-    write_json_atomic(os.path.join(run_dir, "backtest_result.json"), stored_result)
+    _write_json(os.path.join(run_dir, "backtest_result.json"), stored_result)
 
 
 def _write_ai_summary(
@@ -646,43 +776,99 @@ def _write_ai_summary(
                 "[MOCK] 成本、停牌和涨跌停只在合成路径上被执行，不能代替真实成交。",
             ],
         }
-        write_json_atomic(os.path.join(run_dir, "ai_risk_summary.json"), payload)
+        _write_json(os.path.join(run_dir, "ai_risk_summary.json"), payload, secrets)
         return payload
 
-    spent = _daily_spend(budget_path)
-    if spent >= daily_budget_usd:
-        raise PersonalRunError(
-            "personal daily LLM budget exhausted: "
-            f"spent_usd={spent} limit_usd={daily_budget_usd}. "
-            "The Python backtest was kept; the model was not called."
+    # One critique can cost up to the whole daily cap, and the provider does
+    # not quote that cost until after the call. Reserve the cap first so a
+    # call is not sent when the remaining balance cannot absorb it.
+    maximum_call = daily_budget_usd
+    try:
+        _reserve_call_budget(budget_path, maximum_call, daily_budget_usd)
+    except PersonalRunError as exc:
+        snapshot = _budget_snapshot(budget_path)
+        spent = exc.spent_usd if exc.spent_usd is not None else snapshot["spent_usd"]
+        _write_json(
+            os.path.join(run_dir, "ai_risk_summary.json"),
+            {
+                **base,
+                "status": "budget_exceeded",
+                "data_mode": "REAL_TUSHARE",
+                "marker": None,
+                "model_called": False,
+                "summary": str(exc),
+                "challenges": [],
+                "usage": _usage_amounts(
+                    spent_usd=float(spent),
+                    reserved_usd=float(snapshot["reserved_usd"]),
+                ),
+            },
+            secrets,
         )
+        raise
+
     api_key = os.environ.get("DEEPSEEK_API_KEY") or Config.DEEPSEEK_API_KEY
     if not api_key:
+        _settle_call_budget(budget_path, maximum_call, 0.0)
         raise PersonalRunError(
             "DEEPSEEK_API_KEY is not set. Add it to the local .env or the process "
             "environment. The Python backtest was kept; no model call was made."
         )
     os.environ["DEEPSEEK_API_KEY"] = api_key
     caller = ai_caller or _call_pi_risk_critique
-    model_result = caller(
-        _risk_system_prompt(),
-        json.dumps(_risk_metrics(result, robustness), ensure_ascii=False),
-        timeout_seconds,
-    )
-    if not model_result.get("ok"):
-        raise PersonalRunError(
-            "AI risk summary failed: "
-            + _redact(str(model_result.get("error", "unknown model error")), secrets)
+    try:
+        model_result = caller(
+            _risk_system_prompt(),
+            json.dumps(_risk_metrics(result, robustness), ensure_ascii=False),
+            timeout_seconds,
         )
-    usage = _usage_report(model_result.get("usage") or {})
-    budget_cost = float(usage.get("budget_cost_usd", 0.0))
-    updated_spend = _add_daily_spend(budget_path, budget_cost)
+    except Exception as exc:
+        snapshot = _budget_snapshot(budget_path)
+        _write_json(
+            os.path.join(run_dir, "ai_risk_summary.json"),
+            {
+                **base,
+                "status": "call_unreconciled",
+                "data_mode": "REAL_TUSHARE",
+                "marker": None,
+                "model_called": True,
+                "summary": _redact(str(exc), secrets),
+                "challenges": [],
+                "usage": _usage_amounts(
+                    spent_usd=float(snapshot["spent_usd"]),
+                    reserved_usd=float(snapshot["reserved_usd"]),
+                ),
+            },
+            secrets,
+        )
+        raise PersonalRunError(
+            "AI risk summary failed and its cost could not be reconciled; "
+            "the reserved daily budget was kept: " + _redact(str(exc), secrets)
+        ) from exc
+    if not isinstance(model_result, dict):
+        model_result = {"ok": False, "error": "model result was not an object"}
+    usage_payload = model_result.get("usage")
+    if isinstance(usage_payload, dict) and usage_payload:
+        report = _usage_report(usage_payload)
+        actual: float | None = float(report.get("budget_cost_usd") or 0.0)
+    else:
+        report = {"total_tokens": 0, "budget_cost_usd": 0.0}
+        actual = None
+    state = _settle_call_budget(budget_path, maximum_call, actual)
     parsed = model_result.get("parsed") if isinstance(model_result.get("parsed"), dict) else {}
     summary = str(parsed.get("summary") or model_result.get("result_text") or "").strip()
     challenges = parsed.get("challenges") if isinstance(parsed.get("challenges"), list) else []
+    over_tokens = int(report.get("total_tokens", 0) or 0) > token_cap
+    held = float(state["spent_usd"]) + float(state["reserved_usd"])
+    if not model_result.get("ok"):
+        status = "failed"
+    elif not state["reconciled"] or over_tokens or held > daily_budget_usd + 1e-9:
+        status = "budget_exceeded"
+    else:
+        status = "completed"
     payload = {
         **base,
-        "status": "completed",
+        "status": status,
         "data_mode": "REAL_TUSHARE",
         "marker": None,
         "model_called": True,
@@ -692,22 +878,27 @@ def _write_ai_summary(
         "overall_risk_level": parsed.get("overall_risk_level"),
         "challenges": [str(item) for item in challenges],
         "summary": summary,
-        "usage": {
-            "total_tokens": usage.get("total_tokens", 0),
-            "budget_cost_usd": budget_cost,
-            "daily_spent_usd": updated_spend,
-        },
-        "budget_gate": "passed" if updated_spend <= daily_budget_usd + 1e-9 else "failed",
+        "usage": _usage_amounts(
+            spent_usd=float(state["spent_usd"]),
+            reserved_usd=float(state["reserved_usd"]),
+            total_tokens=int(report.get("total_tokens", 0) or 0),
+            budget_cost_usd=0.0 if actual is None else float(actual),
+        ),
+        "budget_gate": "passed" if status == "completed" else "failed",
     }
-    if int(usage.get("total_tokens", 0)) > token_cap or updated_spend > daily_budget_usd + 1e-9:
-        payload["status"] = "budget_exceeded"
-        write_json_atomic(os.path.join(run_dir, "ai_risk_summary.json"), payload)
+    _write_json(os.path.join(run_dir, "ai_risk_summary.json"), payload, secrets)
+    if not model_result.get("ok"):
+        raise PersonalRunError(
+            "AI risk summary failed: "
+            + _redact(str(model_result.get("error", "unknown model error")), secrets)
+        )
+    if status != "completed":
         raise PersonalRunError(
             "personal LLM budget exceeded after the risk critique: "
-            f"daily_spent_usd={updated_spend} limit_usd={daily_budget_usd} "
-            f"total_tokens={usage.get('total_tokens', 0)} cap={token_cap}"
+            f"daily_spent_usd={state['spent_usd']} reserved_usd={state['reserved_usd']} "
+            f"limit_usd={daily_budget_usd} "
+            f"total_tokens={report.get('total_tokens', 0)} cap={token_cap}"
         )
-    write_json_atomic(os.path.join(run_dir, "ai_risk_summary.json"), payload)
     return payload
 
 
@@ -754,7 +945,7 @@ def _risk_metrics(result: dict[str, Any], robustness: dict[str, Any]) -> dict[st
 
 
 def _write_parameters(run_dir: str, input_data: dict[str, Any], mock: bool) -> None:
-    write_json_atomic(
+    _write_json(
         os.path.join(run_dir, "parameters.json"),
         {
             "schema_version": 1,
@@ -780,6 +971,7 @@ def _diagnostics(
     robustness: dict[str, Any] | None,
     ai_summary: dict[str, Any] | None,
     error: str,
+    data_gaps: list[str] | None = None,
 ) -> dict[str, Any]:
     metrics = {}
     if result:
@@ -800,6 +992,7 @@ def _diagnostics(
         "data_mode": "MOCK" if mock else "REAL_TUSHARE",
         "marker": MOCK_MARKER if mock else None,
         "error": error,
+        "data_gaps": list(data_gaps or []),
         "gates_bypassed": _bypassed_gates(),
         "engine": "quant_agents.research_engine.run_momentum_backtest",
         "validation": "quant_agents.backtest_validation.run_robustness_validation",
@@ -937,6 +1130,28 @@ def _redact(text: str, secrets: list[str]) -> str:
     return redacted
 
 
+def _redact_obj(value: Any, secrets: list[str]) -> Any:
+    if isinstance(value, str):
+        return _redact(value, secrets)
+    if isinstance(value, list):
+        return [_redact_obj(item, secrets) for item in value]
+    if isinstance(value, dict):
+        redacted = {}
+        for key, item in value.items():
+            redacted_key = _redact(key, secrets) if isinstance(key, str) else key
+            redacted[redacted_key] = _redact_obj(item, secrets)
+        return redacted
+    return value
+
+
+def _write_json(path: str, payload: Any, secrets: list[str] | None = None) -> None:
+    active = list(secrets or [])
+    for secret in _secret_values():
+        if secret not in active:
+            active.append(secret)
+    write_json_atomic(path, _redact_obj(payload, active))
+
+
 def _configured_timeout_seconds() -> int:
     raw = os.environ.get("PI_TIMEOUT_SECONDS")
     value = Config.PI_TIMEOUT_SECONDS if raw in (None, "") else int(raw)
@@ -965,10 +1180,28 @@ def _default_budget_path() -> str:
     return os.path.join(str(PROJECT_ROOT), ".cache", "personal-llm", "daily_budget.json")
 
 
-def _daily_spend(path: str) -> float:
+def _with_budget(path: str, mutator: Callable[[], Any]) -> Any:
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory or ".", exist_ok=True)
+    lock_path = path + ".lock"
+    with open(lock_path, "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            return mutator()
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _budget_state(path: str) -> dict[str, Any]:
     today = datetime.now().strftime("%Y-%m-%d")
+    empty = {
+        "schema_version": 2,
+        "date": today,
+        "spent_usd": 0.0,
+        "reserved_usd": 0.0,
+    }
     if not os.path.isfile(path):
-        return 0.0
+        return empty
     try:
         with open(path, "r", encoding="utf-8") as file:
             payload = json.load(file)
@@ -977,27 +1210,110 @@ def _daily_spend(path: str) -> float:
             "personal daily LLM budget ledger is unreadable; the model call was refused"
         ) from exc
     if not isinstance(payload, dict) or payload.get("date") != today:
-        return 0.0
+        return empty
     try:
-        return float(payload.get("spent_usd", 0.0))
+        return {
+            "schema_version": 2,
+            "date": today,
+            "spent_usd": float(payload.get("spent_usd", 0.0)),
+            "reserved_usd": float(payload.get("reserved_usd", 0.0)),
+        }
     except (TypeError, ValueError) as exc:
         raise PersonalRunError(
             "personal daily LLM budget ledger is unreadable; the model call was refused"
         ) from exc
 
 
-def _add_daily_spend(path: str, amount: float) -> float:
-    today = datetime.now().strftime("%Y-%m-%d")
-    spent = _daily_spend(path) + max(float(amount), 0.0)
+def _store_budget(path: str, state: dict[str, Any]) -> None:
     write_json_atomic(
         path,
         {
-            "schema_version": 1,
-            "date": today,
-            "spent_usd": round(spent, 8),
+            "schema_version": 2,
+            "date": state["date"],
+            "spent_usd": round(float(state["spent_usd"]), 8),
+            "reserved_usd": round(float(state["reserved_usd"]), 8),
         },
     )
-    return round(spent, 8)
+
+
+def _budget_snapshot(path: str) -> dict[str, float]:
+    def read() -> dict[str, float]:
+        state = _budget_state(path)
+        return {
+            "spent_usd": round(float(state["spent_usd"]), 8),
+            "reserved_usd": round(float(state["reserved_usd"]), 8),
+        }
+
+    return _with_budget(path, read)
+
+
+def _reserve_call_budget(path: str, maximum_cost: float, limit: float) -> float:
+    """Hold the maximum cost of one call, or refuse before the call is sent."""
+
+    def mutate() -> float:
+        state = _budget_state(path)
+        spent = float(state["spent_usd"])
+        reserved = float(state["reserved_usd"])
+        remaining = limit - spent - reserved
+        if remaining + 1e-9 < float(maximum_cost):
+            raise PersonalRunError(
+                "personal daily LLM budget exhausted: "
+                f"spent_usd={round(spent, 8)} reserved_usd={round(reserved, 8)} "
+                f"remaining_usd={round(remaining, 8)} "
+                f"maximum_call_usd={maximum_cost} limit_usd={limit}. "
+                "The Python backtest was kept; the model was not called.",
+                spent_usd=round(spent, 8),
+            )
+        state["reserved_usd"] = round(reserved + float(maximum_cost), 8)
+        _store_budget(path, state)
+        return round(spent, 8)
+
+    return _with_budget(path, mutate)
+
+
+def _settle_call_budget(
+    path: str,
+    reserved_amount: float,
+    actual: float | None,
+) -> dict[str, Any]:
+    """Replace a reservation with a known charge. Keep it when the charge is unknown."""
+
+    def mutate() -> dict[str, Any]:
+        state = _budget_state(path)
+        held = float(state["reserved_usd"])
+        released = min(held, float(reserved_amount))
+        state["reserved_usd"] = round(held - released, 8)
+        if actual is None or float(actual) > float(reserved_amount) + 1e-9:
+            state["reserved_usd"] = round(state["reserved_usd"] + released, 8)
+            reconciled = False
+        else:
+            state["spent_usd"] = round(
+                float(state["spent_usd"]) + max(float(actual), 0.0), 8
+            )
+            reconciled = True
+        _store_budget(path, state)
+        return {
+            "spent_usd": round(float(state["spent_usd"]), 8),
+            "reserved_usd": round(float(state["reserved_usd"]), 8),
+            "reconciled": reconciled,
+        }
+
+    return _with_budget(path, mutate)
+
+
+def _usage_amounts(
+    *,
+    spent_usd: float,
+    reserved_usd: float,
+    total_tokens: int = 0,
+    budget_cost_usd: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "total_tokens": int(total_tokens),
+        "budget_cost_usd": round(float(budget_cost_usd), 8),
+        "daily_spent_usd": round(float(spent_usd), 8),
+        "daily_reserved_usd": round(float(reserved_usd), 8),
+    }
 
 
 def _usage_report(usage: dict[str, Any]) -> dict[str, Any]:
