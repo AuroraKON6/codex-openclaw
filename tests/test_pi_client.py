@@ -99,6 +99,33 @@ class PiClientTests(unittest.TestCase):
         self.assertTrue(result["policy"]["all_tools_disabled"])
         self.assertEqual(run.call_args.kwargs["input"], "prompt")
 
+    def test_invalid_json_keeps_known_usage_and_command_caps_output(self):
+        message = {
+            "role": "assistant",
+            "provider": "deepseek",
+            "model": Config.DEEPSEEK_MODEL,
+            "stopReason": "stop",
+            "usage": {"cost": {"total": 0.3}},
+            "content": [{"type": "text", "text": "invalid JSON"}],
+        }
+        stdout = json.dumps({"type": "message_end", "message": message})
+        completed = subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=stdout, stderr=""
+        )
+        with tempfile.TemporaryDirectory() as state_dir, patch(
+            "quant_agents.pi_client.subprocess.run", return_value=completed
+        ) as run:
+            client = PiClient(cli_path="C:\\pi\\dist\\cli.js", state_dir=state_dir)
+            result = client.agent_turn_json(
+                "role", "system", "prompt", max_output_tokens=32768
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["usage"], {"cost": {"total": 0.3}})
+        self.assertIn("not a JSON object", result["error"])
+        command = run.call_args.args[0]
+        self.assertIn("--max-tokens", command)
+        self.assertIn("32768", command)
+
     def test_agent_turn_rejects_provider_model_or_tool_drift(self):
         samples = [
             _jsonl(provider="other"),

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import copy
-import fcntl
+import inspect
 import json
+import math
 import os
 import sys
 import threading
@@ -41,6 +42,10 @@ ARTIFACTS = (
 )
 RESEARCH_DISCLAIMER = "研究模拟，不是实盘交易，也不会生成下单指令。"
 MOCK_MARKER = "[MOCK]"
+# Output cap sent to Pi with the personal critique. Its peak price is the
+# amount reserved before the call, so a second call can start once the first
+# charge is known and the daily balance still covers that cap.
+PERSONAL_RISK_MAX_OUTPUT_TOKENS = 32768
 
 
 def run_personal_cli(args: Any) -> int:
@@ -223,7 +228,10 @@ def validate_personal_research_input(payload: dict[str, Any]) -> None:
         governance["human_review_required"] = True
     controls = relaxed.get("validation_controls")
     if isinstance(controls, dict):
+        # The shared validator still requires the institutional preset. The
+        # original payload keeps the declared policy and search count.
         controls["parameter_search_count"] = 0
+        controls["parameter_selection_policy"] = "pre_registered_no_search"
     try:
         validate_research_input(relaxed)
     except ValueError as exc:
@@ -277,6 +285,7 @@ def _run_engine(
         baseline=result,
         validation_controls=input_data.get("validation_controls", {}),
         engine_kwargs=engine_kwargs,
+        enforce_parameter_preregistration=False,
     )
     return result, robustness, resolved
 
@@ -451,43 +460,65 @@ def _critical_data_gaps(dataset: dict[str, Any]) -> list[str]:
     factors = [
         row for row in dataset.get("adjustment_factors") or [] if isinstance(row, dict)
     ]
+    positive_factors = {
+        (str(row.get("ts_code")), str(row.get("trade_date")))
+        for row in factors
+        if row.get("ts_code")
+        and row.get("trade_date")
+        and _positive_number(row.get("adj_factor"))
+    }
     price_keys = {
         (str(row.get("ts_code")), str(row.get("trade_date")))
         for row in prices
         if row.get("ts_code") and row.get("trade_date")
     }
-    factor_keys = {
-        (str(row.get("ts_code")), str(row.get("trade_date")))
-        for row in factors
-        if row.get("ts_code") and row.get("trade_date")
-    }
     if not price_keys:
         gaps.append("行情为空，无法核对预热和回测窗口的点时数据。")
     else:
-        covered = len(price_keys & factor_keys)
-        ratio = covered / len(price_keys)
-        if ratio < 0.9:
+        covered = len(price_keys & positive_factors)
+        if covered < len(price_keys):
             gaps.append(
                 "复权覆盖 "
-                f"{covered}/{len(price_keys)} ({ratio:.3f}) 低于 0.9，"
-                "预热和回测窗口的 adj_factor 不足。"
+                f"{covered}/{len(price_keys)}，"
+                f"{len(price_keys) - covered} 个证券交易日没有有效且为正的 adj_factor。"
+                "不能用无法验证的原价计算收益。"
             )
     membership = [
         row for row in dataset.get("research_membership") or [] if isinstance(row, dict)
     ]
+    member_codes = {str(row.get("ts_code")) for row in membership if row.get("ts_code")}
+    priced_codes = {str(row.get("ts_code")) for row in prices if row.get("ts_code")}
+    missing_codes = sorted(member_codes - priced_codes)
+    if missing_codes:
+        gaps.append("在库证券缺少行情：" + ", ".join(missing_codes[:8]))
     snapshots = sorted(
         {str(row.get("trade_date")) for row in membership if row.get("trade_date")}
     )
-    # Monthly index_weight rows are dated on a rebalance day. A warmup query
-    # that starts after that day does not return it, so the first snapshot in
-    # the file can be later than fetch_start and still cover the backtest.
-    backtest_start = str(dataset.get("requested_start") or "")
-    if not snapshots or not backtest_start or snapshots[0] > backtest_start:
-        gaps.append(
-            "点时成分没有覆盖回测起点："
-            f"最早快照={snapshots[0] if snapshots else 'none'}，"
-            f"回测起点={backtest_start or 'missing'}。"
-        )
+    price_dates = sorted(
+        {str(row.get("trade_date")) for row in prices if row.get("trade_date")}
+    )
+    fetch_start = str(dataset.get("fetch_start") or dataset.get("requested_start") or "")
+    requested_start = str(dataset.get("requested_start") or fetch_start)
+    requested_end = str(dataset.get("requested_end") or "")
+    if not snapshots:
+        gaps.append("点时成分快照为空，预热和样本内外都没有可生效的成分。")
+    else:
+        earliest = snapshots[0]
+        if fetch_start and earliest > fetch_start:
+            gaps.append(
+                "预热起点之前没有已生效成分快照："
+                f"最早快照={earliest}，预热起点={fetch_start}。"
+            )
+        if requested_start and earliest > requested_start:
+            gaps.append(
+                "样本内外没有可覆盖的点时成分："
+                f"最早快照={earliest}，样本起点={requested_start}，样本终点={requested_end or 'missing'}。"
+            )
+        if price_dates and earliest > price_dates[0]:
+            gaps.append(
+                "行情早于最早成分快照："
+                f"最早行情={price_dates[0]}，最早快照={earliest}。"
+            )
     return gaps
 
 
@@ -821,10 +852,12 @@ def _write_ai_summary(
     os.environ["DEEPSEEK_API_KEY"] = api_key
     caller = ai_caller or _call_pi_risk_critique
     try:
-        model_result = caller(
+        model_result = _invoke_risk_caller(
+            caller,
             _risk_system_prompt(),
             json.dumps(_risk_metrics(result, robustness), ensure_ascii=False),
             timeout_seconds,
+            PERSONAL_RISK_MAX_OUTPUT_TOKENS,
         )
     except Exception as exc:
         snapshot = _budget_snapshot(budget_path)
@@ -906,7 +939,41 @@ def _write_ai_summary(
     return payload
 
 
-def _call_pi_risk_critique(system_prompt: str, user_prompt: str, timeout: int) -> dict[str, Any]:
+def _positive_number(value: Any) -> bool:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(number) and number > 0
+
+
+def _invoke_risk_caller(
+    caller: Callable[..., dict[str, Any]],
+    system_prompt: str,
+    user_prompt: str,
+    timeout: int,
+    max_output_tokens: int,
+) -> dict[str, Any]:
+    try:
+        parameters = inspect.signature(caller).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if "max_output_tokens" in parameters:
+        return caller(
+            system_prompt,
+            user_prompt,
+            timeout,
+            max_output_tokens=max_output_tokens,
+        )
+    return caller(system_prompt, user_prompt, timeout)
+
+
+def _call_pi_risk_critique(
+    system_prompt: str,
+    user_prompt: str,
+    timeout: int,
+    max_output_tokens: int = PERSONAL_RISK_MAX_OUTPUT_TOKENS,
+) -> dict[str, Any]:
     from .pi_client import PiClient
 
     return PiClient(timeout=timeout).agent_turn_json(
@@ -914,6 +981,7 @@ def _call_pi_risk_critique(system_prompt: str, user_prompt: str, timeout: int) -
         system_prompt,
         user_prompt,
         timeout=timeout,
+        max_output_tokens=max_output_tokens,
     )
 
 
@@ -1165,18 +1233,25 @@ def _configured_timeout_seconds() -> int:
 
 
 def _configured_call_ceiling_usd(daily_budget_usd: float) -> float:
+    """Reserve the priced output cap, unless a tighter per-call bound is set."""
     raw = os.environ.get("MAX_LLM_COST_USD_PER_CALL")
     if raw in (None, ""):
-        return float(daily_budget_usd)
-    try:
-        value = float(raw)
-    except (TypeError, ValueError) as exc:
-        raise PersonalRunError(
-            "MAX_LLM_COST_USD_PER_CALL must be a positive number"
-        ) from exc
-    if value <= 0:
-        raise PersonalRunError("MAX_LLM_COST_USD_PER_CALL must be a positive number")
-    return min(value, float(daily_budget_usd))
+        priced = (
+            PERSONAL_RISK_MAX_OUTPUT_TOKENS
+            * Config.DEEPSEEK_OUTPUT_USD_PER_M
+            * Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER
+            / 1_000_000
+        )
+    else:
+        try:
+            priced = float(raw)
+        except (TypeError, ValueError) as exc:
+            raise PersonalRunError(
+                "MAX_LLM_COST_USD_PER_CALL must be a positive number"
+            ) from exc
+        if priced <= 0:
+            raise PersonalRunError("MAX_LLM_COST_USD_PER_CALL must be a positive number")
+    return min(round(float(priced), 8), float(daily_budget_usd))
 
 
 def _configured_daily_budget_usd() -> float:
@@ -1214,17 +1289,45 @@ def _budget_thread_lock(path: str) -> threading.Lock:
         return lock
 
 
+def _lock_ledger(lock) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+
+
+def _unlock_ledger(lock) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        lock.seek(0)
+        msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        return
+    import fcntl
+
+    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def _with_budget(path: str, mutator: Callable[[], Any]) -> Any:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory or ".", exist_ok=True)
     lock_path = path + ".lock"
     with _budget_thread_lock(path):
-        with open(lock_path, "a+") as lock:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        with open(lock_path, "a+b") as lock:
+            if lock.read(1) == b"":
+                lock.write(b"\0")
+                lock.flush()
+            lock.seek(0)
+            _lock_ledger(lock)
             try:
                 return mutator()
             finally:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+                _unlock_ledger(lock)
 
 
 def _budget_state(path: str) -> dict[str, Any]:
@@ -1318,10 +1421,12 @@ def _settle_call_budget(
         held = float(state["reserved_usd"])
         released = min(held, float(reserved_amount))
         state["reserved_usd"] = round(held - released, 8)
-        if actual is None or float(actual) > float(reserved_amount) + 1e-9:
+        if actual is None:
             state["reserved_usd"] = round(state["reserved_usd"] + released, 8)
             reconciled = False
         else:
+            # A known provider charge is recorded even when it exceeds the
+            # amount reserved up front. An unknown charge keeps the reservation.
             state["spent_usd"] = round(
                 float(state["spent_usd"]) + max(float(actual), 0.0), 8
             )

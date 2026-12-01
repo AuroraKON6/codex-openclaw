@@ -77,8 +77,13 @@ class PiClient:
         self.state_dir = os.path.abspath(state_dir or Config.PI_STATE_DIR)
         self.timeout = timeout or Config.PI_TIMEOUT_SECONDS
 
-    def build_command(self, system_prompt: str) -> list[str]:
-        return [
+    def build_command(
+        self,
+        system_prompt: str,
+        *,
+        max_output_tokens: int | None = None,
+    ) -> list[str]:
+        command = [
             self.node_cli,
             self.cli_path,
             "--mode",
@@ -93,6 +98,11 @@ class PiClient:
             "--system-prompt",
             system_prompt,
         ]
+        if max_output_tokens is not None:
+            if int(max_output_tokens) <= 0:
+                raise PiRuntimeError("max_output_tokens must be positive")
+            command.extend(["--max-tokens", str(int(max_output_tokens))])
+        return command
 
     def agent_turn_json(
         self,
@@ -100,9 +110,12 @@ class PiClient:
         system_prompt: str,
         user_prompt: str,
         timeout: int | None = None,
+        max_output_tokens: int | None = None,
     ) -> dict[str, Any]:
         start = time.monotonic()
-        command = self.build_command(system_prompt)
+        command = self.build_command(
+            system_prompt, max_output_tokens=max_output_tokens
+        )
         try:
             process = subprocess.run(
                 command,
@@ -153,6 +166,7 @@ class PiClient:
                 "policy": self.command_policy(),
             }
 
+        usage: dict[str, Any] = {}
         try:
             events = parse_pi_jsonl(stdout)
             final_event = final_assistant_message(events)
@@ -160,6 +174,9 @@ class PiClient:
                 (event for event in events if event.get("type") == "session"), {}
             )
             message = final_event["message"]
+            raw_usage = message.get("usage")
+            if isinstance(raw_usage, dict):
+                usage = raw_usage
             provider = str(message.get("provider", ""))
             model = str(message.get("model", ""))
             if provider.lower() != "deepseek":
@@ -193,7 +210,7 @@ class PiClient:
                 "session_id": str(session.get("id", "")),
                 "provider": provider,
                 "model": model,
-                "usage": message.get("usage", {}),
+                "usage": usage,
                 "stop_reason": message.get("stopReason", ""),
                 "response_id": message.get("responseId", ""),
                 "agent_id": agent_id,
@@ -208,6 +225,7 @@ class PiClient:
                 "stderr": stderr,
                 "elapsed_s": elapsed,
                 "error": str(exc),
+                "usage": usage,
                 "agent_id": agent_id,
                 "policy": self.command_policy(),
             }

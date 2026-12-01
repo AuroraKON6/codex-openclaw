@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
@@ -18,6 +19,7 @@ from quant_agents.personal_run import (
     PersonalRunError,
     _build_mock_dataset,
     _enforce_data_gates,
+    _configured_call_ceiling_usd,
     _print_result,
     _reserve_call_budget,
     _write_ai_summary,
@@ -617,7 +619,7 @@ class PersonalRunCliTests(unittest.TestCase):
             with open(held, encoding="utf-8") as file:
                 ledger = json.load(file)
             self.assertEqual(ledger["spent_usd"], 0.0)
-            self.assertEqual(ledger["reserved_usd"], 2.0)
+            self.assertEqual(ledger["reserved_usd"], _configured_call_ceiling_usd(2.0))
             with self.assertRaises(PersonalRunError):
                 _reserve_call_budget(held, 2.0, 2.0)
 
@@ -762,20 +764,21 @@ class PersonalRunCliTests(unittest.TestCase):
             self.assertEqual(payload["stage"], "environment")
             self.assertIn("invalid UTF-8", payload["error"])
 
-    def test_monthly_snapshot_covers_backtest_start_without_fetch_start(self):
+    def test_membership_snapshot_must_already_be_in_effect_at_warmup(self):
         dataset = {
             "data_quality": "GOOD",
             "freshness_lag_trade_days": 0,
-            "prices": [{"ts_code": "000001.SZ", "trade_date": "20250102"}],
+            "prices": [{"ts_code": "000001.SZ", "trade_date": "20241104"}],
             "adjustment_factors": [
-                {"ts_code": "000001.SZ", "trade_date": "20250102", "adj_factor": 1.0}
+                {"ts_code": "000001.SZ", "trade_date": "20241104", "adj_factor": 1.0}
             ],
             "research_membership": [
-                {"ts_code": "000001.SZ", "trade_date": "20241202", "weight": 1.0}
+                {"ts_code": "000001.SZ", "trade_date": "20241101", "weight": 1.0}
             ],
             "request_log": [],
             "fetch_start": "20241102",
             "requested_start": "20250101",
+            "requested_end": "20250530",
         }
         controls = {
             "data_controls": {
@@ -787,11 +790,16 @@ class PersonalRunCliTests(unittest.TestCase):
         self.assertTrue(dataset["suspension_source_present"])
         late = json.loads(json.dumps(dataset))
         late["research_membership"] = [
-            {"ts_code": "000001.SZ", "trade_date": "20250203", "weight": 1.0}
+            {"ts_code": "000001.SZ", "trade_date": "20241104", "weight": 1.0}
         ]
         with self.assertRaises(PersonalRunError) as raised:
             _enforce_data_gates(late, controls)
-        self.assertIn("回测起点", str(raised.exception))
+        self.assertIn("预热起点", str(raised.exception))
+        null_factor = json.loads(json.dumps(dataset))
+        null_factor["adjustment_factors"][0]["adj_factor"] = None
+        with self.assertRaises(PersonalRunError) as raised:
+            _enforce_data_gates(null_factor, controls)
+        self.assertIn("有效且为正", str(raised.exception))
 
     def test_personal_cli_lists_only_files_that_exist(self):
         example = os.path.join(
@@ -967,6 +975,33 @@ class PersonalRunCliTests(unittest.TestCase):
         output = stdout.getvalue()
         self.assertIn("[MOCK]", output)
         self.assertIn("personal backtest completed", output)
+
+    def test_personal_mock_runs_without_fcntl(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        script = (
+            "import builtins, runpy, sys\n"
+            "real = builtins.__import__\n"
+            "def guarded(name, globals=None, locals=None, fromlist=(), level=0):\n"
+            "    if name == 'fcntl':\n"
+            "        raise ModuleNotFoundError('No module named fcntl')\n"
+            "    return real(name, globals, locals, fromlist, level)\n"
+            "builtins.__import__ = guarded\n"
+            "sys.argv = ['quant_agents', 'run', '--personal', '--mock', '--input', sys.argv[1]]\n"
+            "runpy.run_module('quant_agents', run_name='__main__')\n"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script, example],
+            cwd=os.path.dirname(os.path.dirname(__file__)),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("personal backtest completed", completed.stdout)
+        self.assertIn("diagnostics.json", completed.stdout)
 
 
 def _read_json(run_dir, name):

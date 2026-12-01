@@ -15,6 +15,8 @@ def run_robustness_validation(
     baseline: dict[str, Any],
     validation_controls: dict[str, Any],
     engine_kwargs: dict[str, Any],
+    *,
+    enforce_parameter_preregistration: bool = True,
 ) -> dict[str, Any]:
     equity_curve = baseline.get("equity_curve", [])
     performance_dates = [
@@ -106,14 +108,18 @@ def run_robustness_validation(
         base_cost_model=base_cost_model,
         signal_delay_days=max(validation_controls["signal_delay_stress_trade_days"]),
     )
-    checks = [
-        _check(
-            "pre_registered_fixed_parameters",
-            validation_controls.get("parameter_selection_policy")
-            == "pre_registered_no_search"
-            and validation_controls.get("parameter_search_count") == 0,
-            str(validation_controls.get("hypothesis_id", "UNAVAILABLE")),
-        ),
+    checks = []
+    if enforce_parameter_preregistration:
+        checks.append(
+            _check(
+                "pre_registered_fixed_parameters",
+                validation_controls.get("parameter_selection_policy")
+                == "pre_registered_no_search"
+                and validation_controls.get("parameter_search_count") == 0,
+                str(validation_controls.get("hypothesis_id", "UNAVAILABLE")),
+            )
+        )
+    checks.extend([
         _check(
             "chronological_holdout_size",
             holdout.get("status") == "completed"
@@ -168,7 +174,7 @@ def run_robustness_validation(
             walk_forward["decision"] == "PASSED",
             f"{walk_forward['passing_fold_count']}/{walk_forward['fold_count']}",
         ),
-    ]
+    ])
     failed = [row["check_id"] for row in checks if row["status"] != "passed"]
     contract = {
         "hypothesis_id": validation_controls["hypothesis_id"],

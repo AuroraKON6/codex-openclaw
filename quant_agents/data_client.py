@@ -19,6 +19,11 @@ except ImportError:
     ts = None
 
 
+# index_weight rows are dated on a rebalance day. A warmup start that falls
+# on the following weekend would otherwise miss the snapshot already in effect.
+MEMBERSHIP_SNAPSHOT_LOOKBACK_DAYS = 120
+
+
 def _explicit_pro_client(token: str) -> Any:
     """Build a Pro client that stores the token only on the instance."""
     if ts is None:
@@ -189,7 +194,13 @@ class DataClient:
         fetch_start = (
             datetime.strptime(start_date, "%Y%m%d") - timedelta(days=warmup_days)
         ).strftime("%Y%m%d")
-        constituent_history = self.get_csi500_constituent_history(fetch_start, end_date)
+        membership_start = (
+            datetime.strptime(fetch_start, "%Y%m%d")
+            - timedelta(days=MEMBERSHIP_SNAPSHOT_LOOKBACK_DAYS)
+        ).strftime("%Y%m%d")
+        constituent_history = self.get_csi500_constituent_history(
+            membership_start, end_date
+        )
         if not constituent_history:
             detail = "; ".join(self.errors[-3:]) or "no monthly index_weight rows returned"
             raise RuntimeError(f"CSI 500 constituent history unavailable: {detail}")
