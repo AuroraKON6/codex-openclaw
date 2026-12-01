@@ -1,8 +1,10 @@
+import copy
 import io
 import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime
 from contextlib import redirect_stderr, redirect_stdout
@@ -16,6 +18,7 @@ from quant_agents.personal_run import (
     PersonalRunError,
     _build_mock_dataset,
     _enforce_data_gates,
+    _print_result,
     _reserve_call_budget,
     _write_ai_summary,
     _write_market_data,
@@ -758,6 +761,182 @@ class PersonalRunCliTests(unittest.TestCase):
                 payload = json.load(file)
             self.assertEqual(payload["stage"], "environment")
             self.assertIn("invalid UTF-8", payload["error"])
+
+    def test_monthly_snapshot_covers_backtest_start_without_fetch_start(self):
+        dataset = {
+            "data_quality": "GOOD",
+            "freshness_lag_trade_days": 0,
+            "prices": [{"ts_code": "000001.SZ", "trade_date": "20250102"}],
+            "adjustment_factors": [
+                {"ts_code": "000001.SZ", "trade_date": "20250102", "adj_factor": 1.0}
+            ],
+            "research_membership": [
+                {"ts_code": "000001.SZ", "trade_date": "20241202", "weight": 1.0}
+            ],
+            "request_log": [],
+            "fetch_start": "20241102",
+            "requested_start": "20250101",
+        }
+        controls = {
+            "data_controls": {
+                "minimum_data_quality": "GOOD",
+                "max_staleness_trade_days": 0,
+            }
+        }
+        _enforce_data_gates(dataset, controls)
+        self.assertTrue(dataset["suspension_source_present"])
+        late = json.loads(json.dumps(dataset))
+        late["research_membership"] = [
+            {"ts_code": "000001.SZ", "trade_date": "20250203", "weight": 1.0}
+        ]
+        with self.assertRaises(PersonalRunError) as raised:
+            _enforce_data_gates(late, controls)
+        self.assertIn("回测起点", str(raised.exception))
+
+    def test_personal_cli_lists_only_files_that_exist(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        saved = os.environ.pop("TUSHARE_TOKEN", None)
+        try:
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                Config, "TUSHARE_TOKEN", ""
+            ):
+                result = run_personal(
+                    input_path=example,
+                    mock=False,
+                    runs_root=directory,
+                    env_paths=[],
+                    load_env=False,
+                )
+                self.assertEqual(result["exit_code"], 2)
+                self.assertEqual(result["diagnostics"]["stage"], "data")
+                recorded = result["diagnostics"]["artifacts"]
+                disk = sorted(
+                    name
+                    for name in os.listdir(result["run_dir"])
+                    if os.path.isfile(os.path.join(result["run_dir"], name))
+                )
+                buffer = io.StringIO()
+                with redirect_stdout(buffer):
+                    _print_result(result)
+                listed = [
+                    line[2:]
+                    for line in buffer.getvalue().splitlines()
+                    if line.startswith("  ")
+                ]
+                self.assertEqual(
+                    recorded,
+                    ["command.json", "parameters.json", "diagnostics.json"],
+                )
+                self.assertEqual(listed, recorded)
+                self.assertEqual(sorted(listed), disk)
+                self.assertNotIn("nav.json", listed)
+        finally:
+            if saved is not None:
+                os.environ["TUSHARE_TOKEN"] = saved
+
+    def test_per_call_ceiling_admits_one_failed_call_at_one_sixty(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            synthetic = _build_mock_dataset(json.load(file))
+        today = datetime.now().strftime("%Y-%m-%d")
+
+        calls: list[bool] = []
+
+        def billed_failure(*_args):
+            calls.append(True)
+            return {
+                "ok": False,
+                "error": "provider billed then failed",
+                "usage": {"cost": {"total": 0.3}},
+            }
+
+        with tempfile.TemporaryDirectory() as directory:
+            refused = os.path.join(directory, "refused.json")
+            with open(refused, "w", encoding="utf-8") as file:
+                json.dump({"date": today, "spent_usd": 1.9}, file)
+            with patch.dict(
+                os.environ,
+                {
+                    "MAX_LLM_COST_USD_PER_RUN": "2",
+                    "MAX_LLM_COST_USD_PER_CALL": "0.30",
+                    "DEEPSEEK_API_KEY": "sk-test-key",
+                },
+            ), patch(
+                "quant_agents.personal_run._load_real_dataset",
+                side_effect=lambda _input: copy.deepcopy(synthetic),
+            ):
+                blocked = run_personal(
+                    input_path=example,
+                    mock=False,
+                    runs_root=os.path.join(directory, "blocked"),
+                    env_paths=[],
+                    load_env=False,
+                    budget_path=refused,
+                    ai_caller=billed_failure,
+                )
+                self.assertEqual(blocked["exit_code"], 2)
+                self.assertEqual(calls, [])
+                with open(refused, encoding="utf-8") as file:
+                    self.assertEqual(json.load(file)["spent_usd"], 1.9)
+
+                settled = os.path.join(directory, "settled.json")
+                with open(settled, "w", encoding="utf-8") as file:
+                    json.dump({"date": today, "spent_usd": 1.6}, file)
+                failed = run_personal(
+                    input_path=example,
+                    mock=False,
+                    runs_root=os.path.join(directory, "failed"),
+                    env_paths=[],
+                    load_env=False,
+                    budget_path=settled,
+                    ai_caller=billed_failure,
+                )
+                self.assertEqual(failed["exit_code"], 2)
+                self.assertEqual(len(calls), 1)
+                with open(settled, encoding="utf-8") as file:
+                    ledger = json.load(file)
+                self.assertEqual(ledger["spent_usd"], 1.9)
+                self.assertEqual(ledger["reserved_usd"], 0.0)
+
+                shared = os.path.join(directory, "shared.json")
+                with open(shared, "w", encoding="utf-8") as file:
+                    json.dump({"date": today, "spent_usd": 1.6}, file)
+                calls.clear()
+                results: list[dict] = []
+
+                def worker(index: int) -> None:
+                    results.append(
+                        run_personal(
+                            input_path=example,
+                            mock=False,
+                            runs_root=os.path.join(directory, f"race-{index}"),
+                            env_paths=[],
+                            load_env=False,
+                            budget_path=shared,
+                            ai_caller=billed_failure,
+                        )
+                    )
+
+                threads = [
+                    threading.Thread(target=worker, args=(index,)) for index in (0, 1)
+                ]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(60)
+            self.assertEqual(len(results), 2)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(sorted(item["exit_code"] for item in results), [2, 2])
+            with open(shared, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["spent_usd"], 1.9)
+            self.assertEqual(ledger["reserved_usd"], 0.0)
 
     def test_personal_cli_mock_entrypoint(self):
         example = os.path.join(

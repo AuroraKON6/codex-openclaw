@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 import sys
+import threading
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -477,12 +478,15 @@ def _critical_data_gaps(dataset: dict[str, Any]) -> list[str]:
     snapshots = sorted(
         {str(row.get("trade_date")) for row in membership if row.get("trade_date")}
     )
-    anchor = str(dataset.get("fetch_start") or dataset.get("requested_start") or "")
-    if not snapshots or (anchor and snapshots[0] > anchor):
+    # Monthly index_weight rows are dated on a rebalance day. A warmup query
+    # that starts after that day does not return it, so the first snapshot in
+    # the file can be later than fetch_start and still cover the backtest.
+    backtest_start = str(dataset.get("requested_start") or "")
+    if not snapshots or not backtest_start or snapshots[0] > backtest_start:
         gaps.append(
-            "点时成分没有覆盖预热起点："
+            "点时成分没有覆盖回测起点："
             f"最早快照={snapshots[0] if snapshots else 'none'}，"
-            f"预热起点={anchor or 'missing'}。"
+            f"回测起点={backtest_start or 'missing'}。"
         )
     return gaps
 
@@ -779,10 +783,10 @@ def _write_ai_summary(
         _write_json(os.path.join(run_dir, "ai_risk_summary.json"), payload, secrets)
         return payload
 
-    # One critique can cost up to the whole daily cap, and the provider does
-    # not quote that cost until after the call. Reserve the cap first so a
-    # call is not sent when the remaining balance cannot absorb it.
-    maximum_call = daily_budget_usd
+    # The provider does not quote a call until after it is sent. Reserve the
+    # executable per-call ceiling first. Unset, that ceiling is the daily cap.
+    # MAX_LLM_COST_USD_PER_CALL lowers it when a caller knows a tighter bound.
+    maximum_call = _configured_call_ceiling_usd(daily_budget_usd)
     try:
         _reserve_call_budget(budget_path, maximum_call, daily_budget_usd)
     except PersonalRunError as exc:
@@ -1160,6 +1164,21 @@ def _configured_timeout_seconds() -> int:
     return value
 
 
+def _configured_call_ceiling_usd(daily_budget_usd: float) -> float:
+    raw = os.environ.get("MAX_LLM_COST_USD_PER_CALL")
+    if raw in (None, ""):
+        return float(daily_budget_usd)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise PersonalRunError(
+            "MAX_LLM_COST_USD_PER_CALL must be a positive number"
+        ) from exc
+    if value <= 0:
+        raise PersonalRunError("MAX_LLM_COST_USD_PER_CALL must be a positive number")
+    return min(value, float(daily_budget_usd))
+
+
 def _configured_daily_budget_usd() -> float:
     raw = os.environ.get("MAX_LLM_COST_USD_PER_RUN")
     value = Config.MAX_LLM_COST_USD_PER_RUN if raw in (None, "") else float(raw)
@@ -1180,16 +1199,32 @@ def _default_budget_path() -> str:
     return os.path.join(str(PROJECT_ROOT), ".cache", "personal-llm", "daily_budget.json")
 
 
+_BUDGET_LOCKS: dict[str, threading.Lock] = {}
+_BUDGET_LOCKS_GUARD = threading.Lock()
+
+
+def _budget_thread_lock(path: str) -> threading.Lock:
+    # flock on this host does not exclude threads in the same process.
+    key = os.path.abspath(path)
+    with _BUDGET_LOCKS_GUARD:
+        lock = _BUDGET_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _BUDGET_LOCKS[key] = lock
+        return lock
+
+
 def _with_budget(path: str, mutator: Callable[[], Any]) -> Any:
     directory = os.path.dirname(os.path.abspath(path))
     os.makedirs(directory or ".", exist_ok=True)
     lock_path = path + ".lock"
-    with open(lock_path, "a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        try:
-            return mutator()
-        finally:
-            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with _budget_thread_lock(path):
+        with open(lock_path, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            try:
+                return mutator()
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
 def _budget_state(path: str) -> dict[str, Any]:
@@ -1362,7 +1397,11 @@ def _print_result(result: dict[str, Any]) -> None:
     print(f"oos_decision: {result['diagnostics'].get('oos_decision')}")
     print(f"ai_status: {result['diagnostics'].get('ai', {}).get('status')}")
     print("artifacts:")
-    for name in ARTIFACTS:
-        print(f"  {name}")
+    recorded = result.get("diagnostics", {}).get("artifacts")
+    names = recorded if isinstance(recorded, list) else list(ARTIFACTS)
+    run_dir = str(result.get("run_dir") or "")
+    for name in names:
+        if isinstance(name, str) and name and os.path.isfile(os.path.join(run_dir, name)):
+            print(f"  {name}")
     if mock:
         print("[MOCK] synthetic result; real Tushare coverage is not proven")
