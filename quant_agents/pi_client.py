@@ -83,7 +83,12 @@ class PiClient:
         *,
         max_output_tokens: int | None = None,
     ) -> list[str]:
-        command = [
+        # Pi has no --max-tokens flag. The per-request generation cap is
+        # modelOverrides[model].maxTokens in <PI_CODING_AGENT_DIR>/models.json,
+        # so a cap writes that file for the agent dir before the child starts.
+        if max_output_tokens is not None:
+            self._write_model_output_cap(int(max_output_tokens))
+        return [
             self.node_cli,
             self.cli_path,
             "--mode",
@@ -98,11 +103,6 @@ class PiClient:
             "--system-prompt",
             system_prompt,
         ]
-        if max_output_tokens is not None:
-            if int(max_output_tokens) <= 0:
-                raise PiRuntimeError("max_output_tokens must be positive")
-            command.extend(["--max-tokens", str(int(max_output_tokens))])
-        return command
 
     def agent_turn_json(
         self,
@@ -347,6 +347,48 @@ class PiClient:
         environment["PI_OFFLINE"] = "1"
         environment["PI_TELEMETRY"] = "0"
         return environment
+
+    def _write_model_output_cap(self, max_output_tokens: int) -> None:
+        """Pin maxTokens for this agent dir so the provider request is capped.
+
+        The personal path gives each run its own agent dir, so this override
+        cannot leak into the pipeline's Pi calls. Other callers keep the
+        default Pi model configuration.
+        """
+        if max_output_tokens <= 0:
+            raise PiRuntimeError("max_output_tokens must be positive")
+        os.makedirs(self.state_dir, exist_ok=True)
+        path = os.path.join(self.state_dir, "models.json")
+        payload: dict[str, Any] = {}
+        if os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8") as file:
+                    existing = json.load(file)
+                if isinstance(existing, dict):
+                    payload = existing
+            except (OSError, json.JSONDecodeError):
+                payload = {}
+        providers = payload.get("providers")
+        if not isinstance(providers, dict):
+            providers = {}
+            payload["providers"] = providers
+        deepseek = providers.get("deepseek")
+        if not isinstance(deepseek, dict):
+            deepseek = {}
+            providers["deepseek"] = deepseek
+        overrides = deepseek.get("modelOverrides")
+        if not isinstance(overrides, dict):
+            overrides = {}
+            deepseek["modelOverrides"] = overrides
+        current = overrides.get(Config.DEEPSEEK_MODEL)
+        merged = dict(current) if isinstance(current, dict) else {}
+        merged["maxTokens"] = int(max_output_tokens)
+        overrides[Config.DEEPSEEK_MODEL] = merged
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as file:
+            json.dump(payload, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        os.replace(temporary, path)
 
     def _run_metadata(self, command: list[str]) -> dict[str, Any]:
         try:

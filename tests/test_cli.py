@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from datetime import datetime
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,9 +20,9 @@ from quant_agents.personal_run import (
     PersonalRunError,
     _build_mock_dataset,
     _enforce_data_gates,
-    _configured_call_ceiling_usd,
     _print_result,
     _reserve_call_budget,
+    _settle_call_budget,
     _write_ai_summary,
     _write_market_data,
     run_personal,
@@ -543,7 +544,7 @@ class PersonalRunCliTests(unittest.TestCase):
             blocked = os.path.join(directory, "blocked.json")
             with open(blocked, "w", encoding="utf-8") as file:
                 json.dump(
-                    {"date": datetime.now().strftime("%Y-%m-%d"), "spent_usd": 1.9},
+                    {"date": datetime.now().strftime("%Y-%m-%d"), "spent_usd": 2.0},
                     file,
                 )
             calls = []
@@ -568,9 +569,11 @@ class PersonalRunCliTests(unittest.TestCase):
             summary = _read_json(directory, "ai_risk_summary.json")
             self.assertEqual(summary["status"], "budget_exceeded")
             self.assertFalse(summary["model_called"])
-            self.assertEqual(summary["usage"]["daily_spent_usd"], 1.9)
+            self.assertEqual(summary["usage"]["daily_spent_usd"], 2.0)
+            self.assertGreater(summary["request_cost_cap_usd"], 0)
+            self.assertLess(summary["request_cost_cap_usd"], 2.0)
             with open(blocked, encoding="utf-8") as file:
-                self.assertEqual(json.load(file)["spent_usd"], 1.9)
+                self.assertEqual(json.load(file)["spent_usd"], 2.0)
 
             failed = os.path.join(directory, "failed.json")
             with patch.dict(
@@ -596,6 +599,34 @@ class PersonalRunCliTests(unittest.TestCase):
             self.assertEqual(ledger["spent_usd"], 0.3)
             self.assertEqual(ledger["reserved_usd"], 0.0)
 
+            over = os.path.join(directory, "over.json")
+            with patch.dict(
+                os.environ,
+                {"MAX_LLM_COST_USD_PER_RUN": "2", "DEEPSEEK_API_KEY": "sk-test-key"},
+            ):
+                with self.assertRaises(PersonalRunError) as raised:
+                    _write_ai_summary(
+                        directory,
+                        {},
+                        {},
+                        mock=False,
+                        budget_path=over,
+                        ai_caller=lambda *_args: {
+                            "ok": True,
+                            "parsed": {"summary": "billed"},
+                            "usage": {"cost": {"total": 2.3}},
+                        },
+                        secrets=[],
+                    )
+            self.assertIn("budget exceeded", str(raised.exception))
+            with open(over, encoding="utf-8") as file:
+                over_ledger = json.load(file)
+            self.assertEqual(over_ledger["spent_usd"], 2.3)
+            self.assertEqual(over_ledger["reserved_usd"], 0.0)
+            over_summary = _read_json(directory, "ai_risk_summary.json")
+            self.assertEqual(over_summary["status"], "budget_exceeded")
+            self.assertTrue(over_summary["reservation_exceeded"])
+
             held = os.path.join(directory, "held.json")
 
             def explode(*_args):
@@ -616,10 +647,13 @@ class PersonalRunCliTests(unittest.TestCase):
                         secrets=[],
                     )
             self.assertIn("reserved daily budget was kept", str(raised.exception))
+            held_summary = _read_json(directory, "ai_risk_summary.json")
+            cap = held_summary["request_cost_cap_usd"]
+            self.assertGreater(cap, 0)
             with open(held, encoding="utf-8") as file:
                 ledger = json.load(file)
             self.assertEqual(ledger["spent_usd"], 0.0)
-            self.assertEqual(ledger["reserved_usd"], _configured_call_ceiling_usd(2.0))
+            self.assertEqual(ledger["reserved_usd"], cap)
             with self.assertRaises(PersonalRunError):
                 _reserve_call_budget(held, 2.0, 2.0)
 
@@ -773,7 +807,8 @@ class PersonalRunCliTests(unittest.TestCase):
                 {"ts_code": "000001.SZ", "trade_date": "20241104", "adj_factor": 1.0}
             ],
             "research_membership": [
-                {"ts_code": "000001.SZ", "trade_date": "20241101", "weight": 1.0}
+                {"ts_code": "000001.SZ", "trade_date": "20241101", "weight": 1.0},
+                {"ts_code": "000001.SZ", "trade_date": "20250102", "weight": 1.0},
             ],
             "request_log": [],
             "fetch_start": "20241102",
@@ -800,6 +835,35 @@ class PersonalRunCliTests(unittest.TestCase):
         with self.assertRaises(PersonalRunError) as raised:
             _enforce_data_gates(null_factor, controls)
         self.assertIn("有效且为正", str(raised.exception))
+
+    def test_personal_invalid_adjustment_factors_stop_before_metrics(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            strategy = json.load(file)
+            dataset = _build_mock_dataset(strategy)
+        for row in dataset["adjustment_factors"]:
+            row["adj_factor"] = None
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "quant_agents.personal_run._load_real_dataset", return_value=dataset
+            ):
+                result = run_personal(
+                    input_path=example,
+                    mock=False,
+                    runs_root=directory,
+                    env_paths=[],
+                    load_env=False,
+                    ai_caller=lambda *_args: calls.append(True),
+                )
+        self.assertEqual(result["exit_code"], 2)
+        self.assertIsNone(result["diagnostics"]["metrics"].get("trade_count"))
+        self.assertIn("复权覆盖", result["error"])
+        self.assertEqual(calls, [])
+        self.assertFalse(os.path.exists(os.path.join(result["run_dir"], "nav.json")))
 
     def test_personal_cli_lists_only_files_that_exist(self):
         example = os.path.join(
@@ -845,7 +909,7 @@ class PersonalRunCliTests(unittest.TestCase):
             if saved is not None:
                 os.environ["TUSHARE_TOKEN"] = saved
 
-    def test_per_call_ceiling_admits_one_failed_call_at_one_sixty(self):
+    def test_per_call_ceiling_books_known_cost_and_allows_two_calls(self):
         example = os.path.join(
             os.path.dirname(os.path.dirname(__file__)),
             "strategy_round.example.json",
@@ -856,6 +920,14 @@ class PersonalRunCliTests(unittest.TestCase):
 
         calls: list[bool] = []
 
+        def success(*_args):
+            calls.append(True)
+            return {
+                "ok": True,
+                "parsed": {"summary": "fixture", "challenges": []},
+                "usage": {"cost": {"total": 0.3}},
+            }
+
         def billed_failure(*_args):
             calls.append(True)
             return {
@@ -864,47 +936,55 @@ class PersonalRunCliTests(unittest.TestCase):
                 "usage": {"cost": {"total": 0.3}},
             }
 
+        def run(budget, caller, name):
+            return run_personal(
+                input_path=example,
+                mock=False,
+                runs_root=os.path.join(directory, name),
+                env_paths=[],
+                load_env=False,
+                budget_path=budget,
+                ai_caller=caller,
+            )
+
         with tempfile.TemporaryDirectory() as directory:
-            refused = os.path.join(directory, "refused.json")
-            with open(refused, "w", encoding="utf-8") as file:
-                json.dump({"date": today, "spent_usd": 1.9}, file)
             with patch.dict(
                 os.environ,
-                {
-                    "MAX_LLM_COST_USD_PER_RUN": "2",
-                    "MAX_LLM_COST_USD_PER_CALL": "0.30",
-                    "DEEPSEEK_API_KEY": "sk-test-key",
-                },
+                {"MAX_LLM_COST_USD_PER_RUN": "2", "DEEPSEEK_API_KEY": "sk-test-key"},
             ), patch(
                 "quant_agents.personal_run._load_real_dataset",
                 side_effect=lambda _input: copy.deepcopy(synthetic),
             ):
-                blocked = run_personal(
-                    input_path=example,
-                    mock=False,
-                    runs_root=os.path.join(directory, "blocked"),
-                    env_paths=[],
-                    load_env=False,
-                    budget_path=refused,
-                    ai_caller=billed_failure,
-                )
+                affordable = os.path.join(directory, "affordable.json")
+                first = run(affordable, success, "first")
+                second = run(affordable, success, "second")
+                self.assertEqual(first["exit_code"], 0, first["error"])
+                self.assertEqual(second["exit_code"], 0, second["error"])
+                self.assertEqual(len(calls), 2)
+                with open(affordable, encoding="utf-8") as file:
+                    ledger = json.load(file)
+                self.assertEqual(ledger["spent_usd"], 0.6)
+                self.assertEqual(ledger["reserved_usd"], 0.0)
+                summary = _read_json(second["run_dir"], "ai_risk_summary.json")
+                self.assertGreater(summary["request_cost_cap_usd"], 0)
+                self.assertLess(summary["request_cost_cap_usd"], 0.05)
+                self.assertEqual(summary["max_output_tokens"], 2048)
+
+                refused = os.path.join(directory, "refused.json")
+                with open(refused, "w", encoding="utf-8") as file:
+                    json.dump({"date": today, "spent_usd": 2.0}, file)
+                calls.clear()
+                blocked = run(refused, success, "blocked")
                 self.assertEqual(blocked["exit_code"], 2)
                 self.assertEqual(calls, [])
                 with open(refused, encoding="utf-8") as file:
-                    self.assertEqual(json.load(file)["spent_usd"], 1.9)
+                    self.assertEqual(json.load(file)["spent_usd"], 2.0)
 
                 settled = os.path.join(directory, "settled.json")
                 with open(settled, "w", encoding="utf-8") as file:
                     json.dump({"date": today, "spent_usd": 1.6}, file)
-                failed = run_personal(
-                    input_path=example,
-                    mock=False,
-                    runs_root=os.path.join(directory, "failed"),
-                    env_paths=[],
-                    load_env=False,
-                    budget_path=settled,
-                    ai_caller=billed_failure,
-                )
+                calls.clear()
+                failed = run(settled, billed_failure, "failed")
                 self.assertEqual(failed["exit_code"], 2)
                 self.assertEqual(len(calls), 1)
                 with open(settled, encoding="utf-8") as file:
@@ -912,39 +992,143 @@ class PersonalRunCliTests(unittest.TestCase):
                 self.assertEqual(ledger["spent_usd"], 1.9)
                 self.assertEqual(ledger["reserved_usd"], 0.0)
 
-                shared = os.path.join(directory, "shared.json")
-                with open(shared, "w", encoding="utf-8") as file:
-                    json.dump({"date": today, "spent_usd": 1.6}, file)
+                over = os.path.join(directory, "over.json")
                 calls.clear()
-                results: list[dict] = []
 
-                def worker(index: int) -> None:
-                    results.append(
-                        run_personal(
-                            input_path=example,
-                            mock=False,
-                            runs_root=os.path.join(directory, f"race-{index}"),
-                            env_paths=[],
-                            load_env=False,
-                            budget_path=shared,
-                            ai_caller=billed_failure,
-                        )
-                    )
+                def over_cap(*_args):
+                    calls.append(True)
+                    return {
+                        "ok": True,
+                        "parsed": {"summary": "billed"},
+                        "usage": {"cost": {"total": 2.3}},
+                    }
 
-                threads = [
-                    threading.Thread(target=worker, args=(index,)) for index in (0, 1)
-                ]
-                for thread in threads:
-                    thread.start()
-                for thread in threads:
-                    thread.join(60)
-            self.assertEqual(len(results), 2)
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(sorted(item["exit_code"] for item in results), [2, 2])
-            with open(shared, encoding="utf-8") as file:
+                over_result = run(over, over_cap, "over")
+                self.assertEqual(over_result["exit_code"], 2)
+                self.assertEqual(len(calls), 1)
+                with open(over, encoding="utf-8") as file:
+                    ledger = json.load(file)
+                self.assertEqual(ledger["spent_usd"], 2.3)
+                self.assertEqual(ledger["reserved_usd"], 0.0)
+                over_summary = _read_json(
+                    over_result["run_dir"], "ai_risk_summary.json"
+                )
+                self.assertEqual(over_summary["status"], "budget_exceeded")
+                self.assertTrue(over_summary["reservation_exceeded"])
+
+    def test_budget_reservation_is_atomic_under_concurrency(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "budget.json")
+            with open(path, "w", encoding="utf-8") as file:
+                json.dump(
+                    {
+                        "date": datetime.now().strftime("%Y-%m-%d"),
+                        "spent_usd": 0.90,
+                        "reserved_usd": 0.0,
+                    },
+                    file,
+                )
+            outcomes = []
+            barrier = threading.Barrier(2)
+
+            def attempt():
+                barrier.wait()
+                try:
+                    _reserve_call_budget(path, 0.06, 1.0)
+                    outcomes.append("reserved")
+                except PersonalRunError:
+                    outcomes.append("blocked")
+
+            threads = [threading.Thread(target=attempt) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            self.assertEqual(sorted(outcomes), ["blocked", "reserved"])
+            with open(path, encoding="utf-8") as file:
                 ledger = json.load(file)
-            self.assertEqual(ledger["spent_usd"], 1.9)
+            self.assertEqual(ledger["spent_usd"], 0.90)
+            self.assertEqual(ledger["reserved_usd"], 0.06)
+            _settle_call_budget(path, 0.06, 0.06)
+            with open(path, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["spent_usd"], 0.96)
             self.assertEqual(ledger["reserved_usd"], 0.0)
+
+    def test_budget_lock_uses_msvcrt_on_windows(self):
+        fake = types.ModuleType("msvcrt")
+        fake.LK_NBLCK = 2
+        fake.LK_UNLCK = 0
+        events = []
+        fake.locking = lambda fd, mode, nbytes: events.append((mode, nbytes))
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, "budget.json")
+            with patch.dict(sys.modules, {"msvcrt": fake}), patch.object(
+                os, "name", "nt"
+            ):
+                _reserve_call_budget(path, 0.5, 2.0)
+                _settle_call_budget(path, 0.5, 0.4)
+            with open(path, encoding="utf-8") as file:
+                ledger = json.load(file)
+        self.assertEqual(ledger["spent_usd"], 0.4)
+        self.assertEqual(ledger["reserved_usd"], 0.0)
+        self.assertIn((2, 1), events)
+        self.assertIn((0, 1), events)
+
+    def test_personal_mock_entry_does_not_require_fcntl(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.dict(sys.modules, {"fcntl": None}):
+                result = run_personal(
+                    input_path=example,
+                    mock=True,
+                    runs_root=directory,
+                    env_paths=[],
+                    load_env=False,
+                )
+            self.assertEqual(result["exit_code"], 0, result["error"])
+            self.assertTrue(
+                os.path.isfile(os.path.join(result["run_dir"], "diagnostics.json"))
+            )
+
+    def test_personal_parameter_policy_is_recorded_and_scored_without_preregistration(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            strategy = json.load(file)
+        with tempfile.TemporaryDirectory() as directory:
+            for policy in ("pre_registered_no_search", "exploratory"):
+                payload = json.loads(json.dumps(strategy))
+                payload["validation_controls"].update(
+                    {"parameter_search_count": 1, "parameter_selection_policy": policy}
+                )
+                path = os.path.join(directory, policy + ".json")
+                with open(path, "w", encoding="utf-8") as file:
+                    json.dump(payload, file)
+                result = run_personal(
+                    input_path=path,
+                    mock=True,
+                    runs_root=os.path.join(directory, policy),
+                    env_paths=[],
+                    load_env=False,
+                )
+                self.assertEqual(result["exit_code"], 0, result["error"])
+                parameters = _read_json(result["run_dir"], "parameters.json")
+                self.assertEqual(
+                    parameters["input"]["validation_controls"]["parameter_selection_policy"],
+                    policy,
+                )
+                self.assertEqual(
+                    parameters["input"]["validation_controls"]["parameter_search_count"], 1
+                )
+                oos = _read_json(result["run_dir"], "oos_metrics.json")
+                self.assertNotIn("pre_registered_fixed_parameters", oos["failed_checks"])
+                self.assertEqual(oos["failed_checks"], [])
 
     def test_personal_cli_mock_entrypoint(self):
         example = os.path.join(

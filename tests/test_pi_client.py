@@ -99,7 +99,7 @@ class PiClientTests(unittest.TestCase):
         self.assertTrue(result["policy"]["all_tools_disabled"])
         self.assertEqual(run.call_args.kwargs["input"], "prompt")
 
-    def test_invalid_json_keeps_known_usage_and_command_caps_output(self):
+    def test_invalid_json_keeps_known_usage_and_request_caps_output(self):
         message = {
             "role": "assistant",
             "provider": "deepseek",
@@ -117,14 +117,19 @@ class PiClientTests(unittest.TestCase):
         ) as run:
             client = PiClient(cli_path="C:\\pi\\dist\\cli.js", state_dir=state_dir)
             result = client.agent_turn_json(
-                "role", "system", "prompt", max_output_tokens=32768
+                "role", "system", "prompt", max_output_tokens=2048
             )
+            with open(os.path.join(state_dir, "models.json"), encoding="utf-8") as file:
+                models = json.load(file)
         self.assertFalse(result["ok"])
         self.assertEqual(result["usage"], {"cost": {"total": 0.3}})
         self.assertIn("not a JSON object", result["error"])
         command = run.call_args.args[0]
-        self.assertIn("--max-tokens", command)
-        self.assertIn("32768", command)
+        self.assertNotIn("--max-tokens", command)
+        override = models["providers"]["deepseek"]["modelOverrides"][
+            Config.DEEPSEEK_MODEL
+        ]
+        self.assertEqual(override["maxTokens"], 2048)
 
     def test_agent_turn_rejects_provider_model_or_tool_drift(self):
         samples = [

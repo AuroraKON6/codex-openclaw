@@ -72,6 +72,68 @@ class DataClientTests(unittest.TestCase):
             Config.TUSHARE_RETRY_BASE_SECONDS = old_delay
             Config.TUSHARE_CACHE_TTL_HOURS = old_ttl
 
+    def test_membership_query_reaches_before_the_warmup_start(self):
+        from datetime import datetime, timedelta
+
+        codes = ["000001.SZ", "000002.SZ"]
+        dates = []
+        cursor = datetime.strptime("20241101", "%Y%m%d")
+        end = datetime.strptime("20250228", "%Y%m%d")
+        while cursor <= end:
+            if cursor.weekday() < 5:
+                dates.append(cursor.strftime("%Y%m%d"))
+            cursor += timedelta(days=1)
+        snapshots = ["20241101", "20241202", "20250102", "20250203"]
+        index_weight_queries = []
+
+        def records(endpoint, params, use_cache=True):
+            start = params.get("start_date", "")
+            finish = params.get("end_date", "99999999")
+            if endpoint == "index_weight":
+                index_weight_queries.append((start, finish))
+                return [
+                    {"trade_date": date, "con_code": code, "weight": 50.0}
+                    for date in snapshots
+                    if start <= date <= finish
+                    for code in codes
+                ]
+            if endpoint == "trade_cal":
+                return [{"cal_date": date} for date in dates if start <= date <= finish]
+            if endpoint == "suspend_d":
+                return []
+            if endpoint in {"daily", "adj_factor", "stk_limit"}:
+                rows = []
+                for date in dates:
+                    if not (start <= date <= finish):
+                        continue
+                    row = {"ts_code": params["ts_code"], "trade_date": date}
+                    if endpoint == "daily":
+                        row.update({"close": 10.0, "pct_chg": 0.1, "amount": 1000000})
+                    elif endpoint == "adj_factor":
+                        row["adj_factor"] = 1.0
+                    else:
+                        row.update({"up_limit": 11.0, "down_limit": 9.0})
+                    rows.append(row)
+                return rows
+            return []
+
+        with tempfile.TemporaryDirectory() as directory:
+            client = DataClient(
+                pro=object(), cache_dir=directory, sleep_fn=lambda _: None
+            )
+            with patch.object(client, "_query_records", side_effect=records):
+                dataset = client.collect_csi500_research_data(
+                    "20250101", "20250228", research_universe_size=2
+                )
+        fetch_start = dataset["fetch_start"]
+        self.assertEqual(fetch_start, "20241102")
+        self.assertLessEqual(index_weight_queries[0][0], fetch_start)
+        earliest_snapshot = min(
+            row["trade_date"] for row in dataset["research_membership"]
+        )
+        self.assertLessEqual(earliest_snapshot, fetch_start)
+        self.assertEqual(earliest_snapshot, "20241101")
+
     def test_explicit_token_does_not_call_set_token(self):
         calls = {}
 

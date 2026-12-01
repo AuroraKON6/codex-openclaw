@@ -7,6 +7,7 @@ import math
 import os
 import sys
 import threading
+import time
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
@@ -42,10 +43,16 @@ ARTIFACTS = (
 )
 RESEARCH_DISCLAIMER = "研究模拟，不是实盘交易，也不会生成下单指令。"
 MOCK_MARKER = "[MOCK]"
-# Output cap sent to Pi with the personal critique. Its peak price is the
-# amount reserved before the call, so a second call can start once the first
-# charge is known and the daily balance still covers that cap.
-PERSONAL_RISK_MAX_OUTPUT_TOKENS = 32768
+# A short risk critique. The output cap is written into Pi's models.json for
+# this run's private agent dir, so the provider request itself is bounded. Its
+# peak price plus the bounded input price is the amount reserved before the
+# call, allowing a second call once the first charge is known.
+PERSONAL_RISK_MAX_OUTPUT_TOKENS = 2048
+# The critique input is this run's metrics JSON. Refuse to send a prompt above
+# this fixed bound so the reserved per-call cost stays enforceable.
+PERSONAL_RISK_PROMPT_MAX_BYTES = 64_000
+# Upper bound for waiting on the cross-process budget lock.
+BUDGET_LOCK_TIMEOUT_SECONDS = 60.0
 
 
 def run_personal_cli(args: Any) -> int:
@@ -514,6 +521,11 @@ def _critical_data_gaps(dataset: dict[str, Any]) -> list[str]:
                 "样本内外没有可覆盖的点时成分："
                 f"最早快照={earliest}，样本起点={requested_start}，样本终点={requested_end or 'missing'}。"
             )
+        if requested_start and snapshots[-1] < requested_start:
+            gaps.append(
+                "样本内外没有已生效的点时成分快照："
+                f"最新快照={snapshots[-1]}，样本起点={requested_start}，样本终点={requested_end or 'missing'}。"
+            )
         if price_dates and earliest > price_dates[0]:
             gaps.append(
                 "行情早于最早成分快照："
@@ -792,6 +804,7 @@ def _write_ai_summary(
         "daily_budget_usd": daily_budget_usd,
         "daily_budget_env": "MAX_LLM_COST_USD_PER_RUN",
         "max_total_tokens": token_cap,
+        "max_output_tokens": PERSONAL_RISK_MAX_OUTPUT_TOKENS,
         "live_trading": False,
         "disclaimer": RESEARCH_DISCLAIMER,
     }
@@ -815,9 +828,20 @@ def _write_ai_summary(
         return payload
 
     # The provider does not quote a call until after it is sent. Reserve the
-    # executable per-call ceiling first. Unset, that ceiling is the daily cap.
-    # MAX_LLM_COST_USD_PER_CALL lowers it when a caller knows a tighter bound.
-    maximum_call = _configured_call_ceiling_usd(daily_budget_usd)
+    # priced worst case of this request: Pi's models.json caps output, and the
+    # prompt size check below bounds input. A known charge is settled into the
+    # ledger even when it exceeds the reservation; an unknown charge keeps the
+    # reservation held.
+    system_prompt = _risk_system_prompt()
+    user_prompt = json.dumps(_risk_metrics(result, robustness), ensure_ascii=False)
+    prompt_bytes = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8"))
+    if prompt_bytes > PERSONAL_RISK_PROMPT_MAX_BYTES:
+        raise PersonalRunError(
+            "risk critique prompt exceeds the fixed request bound: "
+            f"{prompt_bytes} > {PERSONAL_RISK_PROMPT_MAX_BYTES} bytes"
+        )
+    maximum_call = _planned_call_maximum_usd(system_prompt, user_prompt)
+    base["request_cost_cap_usd"] = maximum_call
     try:
         _reserve_call_budget(budget_path, maximum_call, daily_budget_usd)
     except PersonalRunError as exc:
@@ -850,12 +874,12 @@ def _write_ai_summary(
             "environment. The Python backtest was kept; no model call was made."
         )
     os.environ["DEEPSEEK_API_KEY"] = api_key
-    caller = ai_caller or _call_pi_risk_critique
+    caller = ai_caller or _pi_risk_critique_caller(run_dir)
     try:
         model_result = _invoke_risk_caller(
             caller,
-            _risk_system_prompt(),
-            json.dumps(_risk_metrics(result, robustness), ensure_ascii=False),
+            system_prompt,
+            user_prompt,
             timeout_seconds,
             PERSONAL_RISK_MAX_OUTPUT_TOKENS,
         )
@@ -885,7 +909,7 @@ def _write_ai_summary(
     if not isinstance(model_result, dict):
         model_result = {"ok": False, "error": "model result was not an object"}
     usage_payload = model_result.get("usage")
-    if isinstance(usage_payload, dict) and usage_payload:
+    if _has_reported_usage(usage_payload):
         report = _usage_report(usage_payload)
         actual: float | None = float(report.get("budget_cost_usd") or 0.0)
     else:
@@ -897,9 +921,10 @@ def _write_ai_summary(
     challenges = parsed.get("challenges") if isinstance(parsed.get("challenges"), list) else []
     over_tokens = int(report.get("total_tokens", 0) or 0) > token_cap
     held = float(state["spent_usd"]) + float(state["reserved_usd"])
+    over_daily = held > daily_budget_usd + 1e-9
     if not model_result.get("ok"):
         status = "failed"
-    elif not state["reconciled"] or over_tokens or held > daily_budget_usd + 1e-9:
+    elif actual is None or over_tokens or over_daily:
         status = "budget_exceeded"
     else:
         status = "completed"
@@ -915,6 +940,9 @@ def _write_ai_summary(
         "overall_risk_level": parsed.get("overall_risk_level"),
         "challenges": [str(item) for item in challenges],
         "summary": summary,
+        "reservation_exceeded": bool(
+            actual is not None and actual > maximum_call + 1e-9
+        ),
         "usage": _usage_amounts(
             spent_usd=float(state["spent_usd"]),
             reserved_usd=float(state["reserved_usd"]),
@@ -968,21 +996,47 @@ def _invoke_risk_caller(
     return caller(system_prompt, user_prompt, timeout)
 
 
-def _call_pi_risk_critique(
-    system_prompt: str,
-    user_prompt: str,
-    timeout: int,
-    max_output_tokens: int = PERSONAL_RISK_MAX_OUTPUT_TOKENS,
-) -> dict[str, Any]:
-    from .pi_client import PiClient
+def _pi_risk_critique_caller(run_dir: str) -> Callable[..., dict[str, Any]]:
+    """Bind the request cap to a per-run Pi config directory."""
 
-    return PiClient(timeout=timeout).agent_turn_json(
-        "personal-risk-critique",
-        system_prompt,
-        user_prompt,
-        timeout=timeout,
-        max_output_tokens=max_output_tokens,
-    )
+    def call(
+        system_prompt: str,
+        user_prompt: str,
+        timeout: int,
+        max_output_tokens: int = PERSONAL_RISK_MAX_OUTPUT_TOKENS,
+    ) -> dict[str, Any]:
+        from .pi_client import PiClient
+
+        return PiClient(
+            timeout=timeout,
+            state_dir=os.path.join(run_dir, "pi_runtime"),
+        ).agent_turn_json(
+            "personal-risk-critique",
+            system_prompt,
+            user_prompt,
+            timeout=timeout,
+            max_output_tokens=max_output_tokens,
+        )
+
+    return call
+
+
+def _planned_call_maximum_usd(system_prompt: str, user_prompt: str) -> float:
+    """Priced worst case of one critique request.
+
+    Output is capped by Pi's models.json maxTokens. Input is bounded by the
+    fixed prompt size check. UTF-8 bytes / 2 is a conservative token estimate
+    for mixed English/Chinese JSON; 512 tokens cover Pi's request framing. The
+    approved cache-miss and output rates are used, then the configured budget
+    contingency multiplier is applied.
+    """
+    prompt_bytes = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8"))
+    input_tokens = 512 + (prompt_bytes + 1) // 2
+    cost_usd = (
+        input_tokens * float(Config.DEEPSEEK_INPUT_CACHE_MISS_USD_PER_M)
+        + PERSONAL_RISK_MAX_OUTPUT_TOKENS * float(Config.DEEPSEEK_OUTPUT_USD_PER_M)
+    ) / 1_000_000
+    return round(cost_usd * float(Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER), 8)
 
 
 def _risk_system_prompt() -> str:
@@ -1232,28 +1286,6 @@ def _configured_timeout_seconds() -> int:
     return value
 
 
-def _configured_call_ceiling_usd(daily_budget_usd: float) -> float:
-    """Reserve the priced output cap, unless a tighter per-call bound is set."""
-    raw = os.environ.get("MAX_LLM_COST_USD_PER_CALL")
-    if raw in (None, ""):
-        priced = (
-            PERSONAL_RISK_MAX_OUTPUT_TOKENS
-            * Config.DEEPSEEK_OUTPUT_USD_PER_M
-            * Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER
-            / 1_000_000
-        )
-    else:
-        try:
-            priced = float(raw)
-        except (TypeError, ValueError) as exc:
-            raise PersonalRunError(
-                "MAX_LLM_COST_USD_PER_CALL must be a positive number"
-            ) from exc
-        if priced <= 0:
-            raise PersonalRunError("MAX_LLM_COST_USD_PER_CALL must be a positive number")
-    return min(round(float(priced), 8), float(daily_budget_usd))
-
-
 def _configured_daily_budget_usd() -> float:
     raw = os.environ.get("MAX_LLM_COST_USD_PER_RUN")
     value = Config.MAX_LLM_COST_USD_PER_RUN if raw in (None, "") else float(raw)
@@ -1293,10 +1325,25 @@ def _lock_ledger(lock) -> None:
     if os.name == "nt":
         import msvcrt
 
-        lock.seek(0)
-        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-        return
-    import fcntl
+        deadline = time.monotonic() + BUDGET_LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                return
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise PersonalRunError(
+                        "personal daily LLM budget lock timed out; the model call was refused"
+                    )
+                time.sleep(0.05)
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise PersonalRunError(
+            "no cross-process file lock is available on this platform; "
+            "the model call was refused"
+        ) from exc
 
     fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
 
@@ -1414,7 +1461,13 @@ def _settle_call_budget(
     reserved_amount: float,
     actual: float | None,
 ) -> dict[str, Any]:
-    """Replace a reservation with a known charge. Keep it when the charge is unknown."""
+    """Replace a reservation with a known charge. Keep it when the charge is unknown.
+
+    A known charge is always recorded, even when it exceeds the reservation or
+    the daily limit: the provider already billed it. The caller turns a daily
+    breach into a failed run. An unknown charge keeps the reservation held so a
+    retry cannot spend that headroom again.
+    """
 
     def mutate() -> dict[str, Any]:
         state = _budget_state(path)
@@ -1424,18 +1477,20 @@ def _settle_call_budget(
         if actual is None:
             state["reserved_usd"] = round(state["reserved_usd"] + released, 8)
             reconciled = False
+            within_reservation = None
         else:
             # A known provider charge is recorded even when it exceeds the
             # amount reserved up front. An unknown charge keeps the reservation.
-            state["spent_usd"] = round(
-                float(state["spent_usd"]) + max(float(actual), 0.0), 8
-            )
+            amount = max(float(actual), 0.0)
+            state["spent_usd"] = round(float(state["spent_usd"]) + amount, 8)
             reconciled = True
+            within_reservation = amount <= float(reserved_amount) + 1e-9
         _store_budget(path, state)
         return {
             "spent_usd": round(float(state["spent_usd"]), 8),
             "reserved_usd": round(float(state["reserved_usd"]), 8),
             "reconciled": reconciled,
+            "within_reservation": within_reservation,
         }
 
     return _with_budget(path, mutate)
@@ -1460,6 +1515,38 @@ def _usage_report(usage: dict[str, Any]) -> dict[str, Any]:
     from .operations import aggregate_model_usage
 
     return aggregate_model_usage([{"agent": "personal_risk_critique", "usage": usage}])
+
+
+def _has_reported_usage(usage: Any) -> bool:
+    """True when the response carries token counts or an explicit provider cost."""
+    if not isinstance(usage, dict) or not usage:
+        return False
+    for key in (
+        "input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "inputTokens",
+        "outputTokens",
+        "totalTokens",
+    ):
+        try:
+            if float(usage.get(key) or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    cost = usage.get("cost")
+    if isinstance(cost, dict):
+        for key in ("total", "total_cost", "totalCost"):
+            if key not in cost:
+                continue
+            try:
+                float(cost.get(key) or 0)
+                return True
+            except (TypeError, ValueError):
+                continue
+    return False
 
 
 def _weekdays(start: datetime, end: datetime) -> list[str]:
