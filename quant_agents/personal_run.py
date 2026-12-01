@@ -48,6 +48,8 @@ MOCK_MARKER = "[MOCK]"
 # peak price plus the bounded input price is the amount reserved before the
 # call, allowing a second call once the first charge is known.
 PERSONAL_RISK_MAX_OUTPUT_TOKENS = 2048
+# A critique below this token count is not usable; refuse before the call.
+PERSONAL_RISK_MIN_OUTPUT_TOKENS = 64
 # The critique input is this run's metrics JSON. Refuse to send a prompt above
 # this fixed bound so the reserved per-call cost stays enforceable.
 PERSONAL_RISK_PROMPT_MAX_BYTES = 64_000
@@ -827,11 +829,11 @@ def _write_ai_summary(
         _write_json(os.path.join(run_dir, "ai_risk_summary.json"), payload, secrets)
         return payload
 
-    # The provider does not quote a call until after it is sent. Reserve the
-    # priced worst case of this request: Pi's models.json caps output, and the
-    # prompt size check below bounds input. A known charge is settled into the
-    # ledger even when it exceeds the reservation; an unknown charge keeps the
-    # reservation held.
+    # The provider does not quote a call until after it is sent. Under the
+    # ledger lock, price billable input first, take the smaller of the
+    # remaining daily balance and MAX_LLM_COST_USD_PER_CALL (when set), and
+    # derive the largest output cap that budget can pay for. The same cap is
+    # written to Pi's models.json so the provider request itself is bounded.
     system_prompt = _risk_system_prompt()
     user_prompt = json.dumps(_risk_metrics(result, robustness), ensure_ascii=False)
     prompt_bytes = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8"))
@@ -840,10 +842,16 @@ def _write_ai_summary(
             "risk critique prompt exceeds the fixed request bound: "
             f"{prompt_bytes} > {PERSONAL_RISK_PROMPT_MAX_BYTES} bytes"
         )
-    maximum_call = _planned_call_maximum_usd(system_prompt, user_prompt)
-    base["request_cost_cap_usd"] = maximum_call
+    per_call_limit = _configured_call_limit_usd(daily_budget_usd)
+    base["per_call_limit_usd"] = round(float(per_call_limit), 8)
+    base["request_cost_cap_usd"] = 0.0
     try:
-        _reserve_call_budget(budget_path, maximum_call, daily_budget_usd)
+        plan = _reserve_planned_call(
+            budget_path,
+            prompt_bytes,
+            daily_budget_usd,
+            per_call_limit,
+        )
     except PersonalRunError as exc:
         snapshot = _budget_snapshot(budget_path)
         spent = exc.spent_usd if exc.spent_usd is not None else snapshot["spent_usd"]
@@ -855,6 +863,7 @@ def _write_ai_summary(
                 "data_mode": "REAL_TUSHARE",
                 "marker": None,
                 "model_called": False,
+                "max_output_tokens": 0,
                 "summary": str(exc),
                 "challenges": [],
                 "usage": _usage_amounts(
@@ -865,6 +874,12 @@ def _write_ai_summary(
             secrets,
         )
         raise
+
+    maximum_call = float(plan["reserved_usd"])
+    request_output_tokens = int(plan["max_output_tokens"])
+    base["max_output_tokens"] = request_output_tokens
+    base["request_cost_cap_usd"] = maximum_call
+    base["billable_input_tokens"] = plan["input_tokens"]
 
     api_key = os.environ.get("DEEPSEEK_API_KEY") or Config.DEEPSEEK_API_KEY
     if not api_key:
@@ -881,7 +896,7 @@ def _write_ai_summary(
             system_prompt,
             user_prompt,
             timeout_seconds,
-            PERSONAL_RISK_MAX_OUTPUT_TOKENS,
+            request_output_tokens,
         )
     except Exception as exc:
         snapshot = _budget_snapshot(budget_path)
@@ -1021,22 +1036,67 @@ def _pi_risk_critique_caller(run_dir: str) -> Callable[..., dict[str, Any]]:
     return call
 
 
-def _planned_call_maximum_usd(system_prompt: str, user_prompt: str) -> float:
-    """Priced worst case of one critique request.
+def _planned_call(
+    prompt_bytes: int,
+    remaining_usd: float,
+    per_call_limit_usd: float,
+    hard_output_cap: int = PERSONAL_RISK_MAX_OUTPUT_TOKENS,
+) -> dict[str, Any]:
+    """Price billable input, then derive the output cap this budget can pay for.
 
-    Output is capped by Pi's models.json maxTokens. Input is bounded by the
-    fixed prompt size check. UTF-8 bytes / 2 is a conservative token estimate
-    for mixed English/Chinese JSON; 512 tokens cover Pi's request framing. The
-    approved cache-miss and output rates are used, then the configured budget
-    contingency multiplier is applied.
+    The spendable amount is min(remaining daily balance, per-call limit). Input
+    cost is charged first from that amount; the rest buys output tokens at the
+    approved output rate. UTF-8 bytes / 2 is a conservative token estimate for
+    mixed English/Chinese JSON; 512 tokens cover Pi's request framing. The
+    contingency multiplier is part of both the reservation and the cap so the
+    ledger and the request limit use the same envelope.
     """
-    prompt_bytes = len(system_prompt.encode("utf-8")) + len(user_prompt.encode("utf-8"))
-    input_tokens = 512 + (prompt_bytes + 1) // 2
-    cost_usd = (
-        input_tokens * float(Config.DEEPSEEK_INPUT_CACHE_MISS_USD_PER_M)
-        + PERSONAL_RISK_MAX_OUTPUT_TOKENS * float(Config.DEEPSEEK_OUTPUT_USD_PER_M)
-    ) / 1_000_000
-    return round(cost_usd * float(Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER), 8)
+    contingency = max(1.0, float(Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER))
+    input_tokens = 512 + (max(0, int(prompt_bytes)) + 1) // 2
+    input_cost = (
+        input_tokens
+        * float(Config.DEEPSEEK_INPUT_CACHE_MISS_USD_PER_M)
+        / 1_000_000
+    )
+    output_price = float(Config.DEEPSEEK_OUTPUT_USD_PER_M) / 1_000_000
+    call_budget = min(float(remaining_usd), float(per_call_limit_usd))
+    if call_budget <= 0:
+        raise PersonalRunError(
+            "personal daily LLM budget exhausted: "
+            f"remaining_usd={round(float(remaining_usd), 8)} "
+            f"per_call_limit_usd={per_call_limit_usd}. "
+            "The Python backtest was kept; the model was not called.",
+            spent_usd=None,
+        )
+    raw_budget = call_budget / contingency
+    if raw_budget <= input_cost:
+        raise PersonalRunError(
+            "personal daily LLM budget exhausted: billable input "
+            f"({input_tokens} tokens, {round(input_cost, 8)} USD) exceeds the "
+            f"spendable {round(call_budget, 8)} USD for this call. "
+            "The Python backtest was kept; the model was not called.",
+            spent_usd=None,
+        )
+    affordable_output = int((raw_budget - input_cost) / output_price)
+    max_output = min(int(hard_output_cap), affordable_output)
+    minimum_output = min(PERSONAL_RISK_MIN_OUTPUT_TOKENS, int(hard_output_cap))
+    if max_output < minimum_output:
+        raise PersonalRunError(
+            "personal daily LLM budget exhausted: only "
+            f"{max_output} output tokens fit in {round(call_budget, 8)} USD, "
+            f"below the minimum {minimum_output}. "
+            "The Python backtest was kept; the model was not called.",
+            spent_usd=None,
+        )
+    reserved = round((input_cost + max_output * output_price) * contingency, 8)
+    return {
+        "input_tokens": input_tokens,
+        "input_cost_usd": round(input_cost, 8),
+        "max_output_tokens": int(max_output),
+        "reserved_usd": reserved,
+        "call_budget_usd": round(call_budget, 8),
+        "contingency_multiplier": contingency,
+    }
 
 
 def _risk_system_prompt() -> str:
@@ -1294,6 +1354,22 @@ def _configured_daily_budget_usd() -> float:
     return value
 
 
+def _configured_call_limit_usd(daily_budget_usd: float) -> float:
+    """Optional per-call ceiling; unset means the whole daily limit is spendable."""
+    raw = os.environ.get("MAX_LLM_COST_USD_PER_CALL")
+    if raw in (None, ""):
+        return float(daily_budget_usd)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise PersonalRunError(
+            "MAX_LLM_COST_USD_PER_CALL must be a positive number"
+        ) from exc
+    if value <= 0:
+        raise PersonalRunError("MAX_LLM_COST_USD_PER_CALL must be a positive number")
+    return min(value, float(daily_budget_usd))
+
+
 def _configured_token_cap() -> int:
     raw = os.environ.get("MAX_LLM_TOTAL_TOKENS_PER_RUN")
     value = Config.MAX_LLM_TOTAL_TOKENS_PER_RUN if raw in (None, "") else int(raw)
@@ -1452,6 +1528,40 @@ def _reserve_call_budget(path: str, maximum_cost: float, limit: float) -> float:
         state["reserved_usd"] = round(reserved + float(maximum_cost), 8)
         _store_budget(path, state)
         return round(spent, 8)
+
+    return _with_budget(path, mutate)
+
+
+def _reserve_planned_call(
+    path: str,
+    prompt_bytes: int,
+    limit: float,
+    per_call_limit: float,
+) -> dict[str, Any]:
+    """Atomically price one critique and hold its input-plus-output cost.
+
+    The output cap is derived from the balance that remains at reservation
+    time, so the request limit and the ledger cannot drift apart. A refusal
+    happens before any provider request.
+    """
+
+    def mutate() -> dict[str, Any]:
+        state = _budget_state(path)
+        spent = float(state["spent_usd"])
+        reserved = float(state["reserved_usd"])
+        remaining = float(limit) - spent - reserved
+        try:
+            plan = _planned_call(prompt_bytes, remaining, per_call_limit)
+        except PersonalRunError as exc:
+            exc.spent_usd = round(spent, 8)
+            raise
+        state["reserved_usd"] = round(reserved + float(plan["reserved_usd"]), 8)
+        _store_budget(path, state)
+        return {
+            **plan,
+            "spent_usd": round(spent, 8),
+            "remaining_usd": round(remaining, 8),
+        }
 
     return _with_budget(path, mutate)
 

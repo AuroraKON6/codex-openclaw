@@ -20,6 +20,7 @@ from quant_agents.personal_run import (
     PersonalRunError,
     _build_mock_dataset,
     _enforce_data_gates,
+    _planned_call,
     _print_result,
     _reserve_call_budget,
     _settle_call_budget,
@@ -570,8 +571,8 @@ class PersonalRunCliTests(unittest.TestCase):
             self.assertEqual(summary["status"], "budget_exceeded")
             self.assertFalse(summary["model_called"])
             self.assertEqual(summary["usage"]["daily_spent_usd"], 2.0)
-            self.assertGreater(summary["request_cost_cap_usd"], 0)
-            self.assertLess(summary["request_cost_cap_usd"], 2.0)
+            self.assertEqual(summary["request_cost_cap_usd"], 0.0)
+            self.assertEqual(summary["per_call_limit_usd"], 2.0)
             with open(blocked, encoding="utf-8") as file:
                 self.assertEqual(json.load(file)["spent_usd"], 2.0)
 
@@ -656,6 +657,114 @@ class PersonalRunCliTests(unittest.TestCase):
             self.assertEqual(ledger["reserved_usd"], cap)
             with self.assertRaises(PersonalRunError):
                 _reserve_call_budget(held, 2.0, 2.0)
+
+    def test_per_call_limit_tightens_the_output_cap_before_the_call(self):
+        today = datetime.now().strftime("%Y-%m-%d")
+        with tempfile.TemporaryDirectory() as directory:
+            ledger_path = os.path.join(directory, "budget.json")
+            with open(ledger_path, "w", encoding="utf-8") as file:
+                json.dump({"date": today, "spent_usd": 1.98}, file)
+            calls = []
+
+            def caller(
+                system_prompt,
+                user_prompt,
+                timeout,
+                max_output_tokens=None,
+            ):
+                calls.append(max_output_tokens)
+                return {
+                    "ok": True,
+                    "parsed": {"summary": "billed over cap"},
+                    "usage": {"cost": {"total": 0.03}},
+                }
+
+            with patch.dict(
+                os.environ,
+                {
+                    "MAX_LLM_COST_USD_PER_RUN": "2",
+                    "MAX_LLM_COST_USD_PER_CALL": "0.01",
+                    "DEEPSEEK_API_KEY": "sk-test-key",
+                },
+            ):
+                with self.assertRaises(PersonalRunError) as raised:
+                    _write_ai_summary(
+                        directory,
+                        {},
+                        {},
+                        mock=False,
+                        budget_path=ledger_path,
+                        ai_caller=caller,
+                        secrets=[],
+                    )
+            self.assertIn("budget exceeded", str(raised.exception))
+            self.assertEqual(len(calls), 1)
+            self.assertLessEqual(calls[0], 2048)
+            self.assertGreaterEqual(calls[0], 64)
+            summary = _read_json(directory, "ai_risk_summary.json")
+            self.assertLessEqual(summary["request_cost_cap_usd"], 0.01)
+            self.assertEqual(summary["per_call_limit_usd"], 0.01)
+            self.assertEqual(summary["max_output_tokens"], calls[0])
+            self.assertTrue(summary["reservation_exceeded"])
+            with open(ledger_path, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["spent_usd"], 2.01)
+            self.assertEqual(ledger["reserved_usd"], 0.0)
+
+            tiny_path = os.path.join(directory, "tiny.json")
+            with open(tiny_path, "w", encoding="utf-8") as file:
+                json.dump({"date": today, "spent_usd": 1.9999}, file)
+            calls.clear()
+            with patch.dict(
+                os.environ,
+                {
+                    "MAX_LLM_COST_USD_PER_RUN": "2",
+                    "MAX_LLM_COST_USD_PER_CALL": "0.01",
+                    "DEEPSEEK_API_KEY": "sk-test-key",
+                },
+            ):
+                with self.assertRaises(PersonalRunError) as raised:
+                    _write_ai_summary(
+                        directory,
+                        {},
+                        {},
+                        mock=False,
+                        budget_path=tiny_path,
+                        ai_caller=caller,
+                        secrets=[],
+                    )
+            self.assertIn("budget exhausted", str(raised.exception))
+            self.assertEqual(calls, [])
+            with open(tiny_path, encoding="utf-8") as file:
+                ledger = json.load(file)
+            self.assertEqual(ledger["spent_usd"], 1.9999)
+            self.assertEqual(ledger.get("reserved_usd", 0.0), 0.0)
+
+    def test_planned_call_ties_the_output_cap_to_the_budget(self):
+        roomy = _planned_call(4_000, 0.02, 0.01)
+        self.assertGreater(roomy["input_tokens"], 0)
+        self.assertLess(roomy["max_output_tokens"], 2048)
+        self.assertGreaterEqual(roomy["max_output_tokens"], 64)
+        self.assertLessEqual(roomy["reserved_usd"], 0.01)
+        contingency = max(
+            1.0, float(Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER)
+        )
+        expected = (
+            roomy["input_cost_usd"]
+            + roomy["max_output_tokens"]
+            * float(Config.DEEPSEEK_OUTPUT_USD_PER_M)
+            / 1_000_000
+        ) * contingency
+        self.assertAlmostEqual(roomy["reserved_usd"], expected, places=5)
+
+        tighter = _planned_call(4_000, 0.005, 0.01)
+        self.assertLess(
+            tighter["max_output_tokens"], roomy["max_output_tokens"]
+        )
+        with self.assertRaises(PersonalRunError):
+            _planned_call(4_000, 0.02, 0.002)
+        with self.assertRaises(PersonalRunError):
+            _planned_call(4_000, 0.0001, 0.01)
 
     def test_personal_redacts_secrets_before_artifacts_are_written(self):
         token = "fixture-tushare-canary"
