@@ -1111,17 +1111,18 @@ class PersonalRunCliTests(unittest.TestCase):
                 ):
                     with self.assertRaises(PersonalRunError):
                         _configured_call_limit_usd(2.0)
-            bad_ledger = os.path.join(directory, "nan-ledger.json")
-            with open(bad_ledger, "w", encoding="utf-8") as file:
-                json.dump(
-                    {
-                        "date": datetime.now().strftime("%Y-%m-%d"),
-                        "spent_usd": float("nan"),
-                    },
-                    file,
-                )
-            with self.assertRaises(PersonalRunError):
-                _budget_snapshot(bad_ledger)
+            for bad_amount in (float("nan"), float("inf")):
+                bad_ledger = os.path.join(directory, "bad-ledger.json")
+                with open(bad_ledger, "w", encoding="utf-8") as file:
+                    json.dump(
+                        {
+                            "date": datetime.now().strftime("%Y-%m-%d"),
+                            "spent_usd": bad_amount,
+                        },
+                        file,
+                    )
+                with self.assertRaises(PersonalRunError):
+                    _budget_snapshot(bad_ledger)
 
     def test_personal_cli_lists_only_files_that_exist(self):
         example = os.path.join(

@@ -319,6 +319,22 @@ class PiRequestCapStubTests(unittest.TestCase):
                 {"MAX_LLM_COST_USD_PER_RUN": "nan"},
                 2.0,
             ),
+            (
+                "nan-per-call",
+                {
+                    "MAX_LLM_COST_USD_PER_RUN": "2",
+                    "MAX_LLM_COST_USD_PER_CALL": "nan",
+                },
+                None,
+            ),
+            (
+                "inf-daily",
+                {
+                    "MAX_LLM_COST_USD_PER_RUN": "inf",
+                    "MAX_LLM_COST_USD_PER_CALL": "0.01",
+                },
+                2.0,
+            ),
         )
         try:
             with tempfile.TemporaryDirectory() as directory:
