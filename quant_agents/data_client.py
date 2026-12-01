@@ -244,16 +244,16 @@ class DataClient:
         prices = _attach_adjustment_factors(prices, adjustment_factors)
         trade_dates = sorted({str(row["trade_date"]) for row in prices if row.get("trade_date")})
         latest_trade_date = trade_dates[-1]
-        expected_window_start = (
-            datetime.strptime(end_date, "%Y%m%d") - timedelta(days=31)
-        ).strftime("%Y%m%d")
-        expected_trade_dates = self.get_trade_dates(expected_window_start, end_date)
-        if not expected_trade_dates:
+        # The full warmup and backtest calendar is the coverage contract, not
+        # just the trailing freshness window. Personal runs prove every open
+        # day has daily rows before computing NAV or calling a model.
+        trade_calendar = self.get_trade_dates(fetch_start, end_date)
+        if not trade_calendar:
             detail = "; ".join(self.errors[-3:]) or "no trading-calendar rows returned"
-            raise RuntimeError(f"trading calendar unavailable for freshness gate: {detail}")
-        expected_latest_trade_date = expected_trade_dates[-1]
+            raise RuntimeError(f"trading calendar unavailable: {detail}")
+        expected_latest_trade_date = trade_calendar[-1]
         freshness_lag_trade_days = sum(
-            1 for value in expected_trade_dates if value > latest_trade_date
+            1 for value in trade_calendar if value > latest_trade_date
         )
         basics = self.get_daily_basic_snapshot(latest_trade_date, successful_price_codes)
         latest_snapshot_date = max(row["trade_date"] for row in constituent_history)
@@ -306,6 +306,7 @@ class DataClient:
             "actual_end": latest_trade_date,
             "expected_latest_trade_date": expected_latest_trade_date,
             "freshness_lag_trade_days": freshness_lag_trade_days,
+            "trade_calendar": trade_calendar,
             "universe_size": len(latest_constituents),
             "constituent_snapshot_count": len(
                 {row["trade_date"] for row in constituent_history}

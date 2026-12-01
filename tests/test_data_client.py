@@ -85,6 +85,7 @@ class DataClientTests(unittest.TestCase):
             cursor += timedelta(days=1)
         snapshots = ["20241101", "20241202", "20250102", "20250203"]
         index_weight_queries = []
+        trade_cal_queries = []
 
         def records(endpoint, params, use_cache=True):
             start = params.get("start_date", "")
@@ -98,6 +99,7 @@ class DataClientTests(unittest.TestCase):
                     for code in codes
                 ]
             if endpoint == "trade_cal":
+                trade_cal_queries.append((start, finish))
                 return [{"cal_date": date} for date in dates if start <= date <= finish]
             if endpoint == "suspend_d":
                 return []
@@ -128,6 +130,12 @@ class DataClientTests(unittest.TestCase):
         fetch_start = dataset["fetch_start"]
         self.assertEqual(fetch_start, "20241102")
         self.assertLessEqual(index_weight_queries[0][0], fetch_start)
+        self.assertTrue(trade_cal_queries)
+        self.assertLessEqual(trade_cal_queries[0][0], fetch_start)
+        self.assertEqual(trade_cal_queries[0][1], "20250228")
+        self.assertEqual(dataset["trade_calendar"][0], "20241104")
+        self.assertEqual(dataset["trade_calendar"][-1], "20250228")
+        self.assertIn("20250101", dataset["trade_calendar"])
         earliest_snapshot = min(
             row["trade_date"] for row in dataset["research_membership"]
         )

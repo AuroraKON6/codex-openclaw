@@ -18,7 +18,10 @@ from quant_agents.config import Config
 from quant_agents.input_validation import validate_research_input
 from quant_agents.personal_run import (
     PersonalRunError,
+    _budget_snapshot,
     _build_mock_dataset,
+    _configured_call_limit_usd,
+    _configured_daily_budget_usd,
     _enforce_data_gates,
     _planned_call,
     _print_result,
@@ -919,6 +922,7 @@ class PersonalRunCliTests(unittest.TestCase):
                 {"ts_code": "000001.SZ", "trade_date": "20241101", "weight": 1.0},
                 {"ts_code": "000001.SZ", "trade_date": "20250102", "weight": 1.0},
             ],
+            "trade_calendar": ["20241104"],
             "request_log": [],
             "fetch_start": "20241102",
             "requested_start": "20250101",
@@ -973,6 +977,151 @@ class PersonalRunCliTests(unittest.TestCase):
         self.assertIn("复权覆盖", result["error"])
         self.assertEqual(calls, [])
         self.assertFalse(os.path.exists(os.path.join(result["run_dir"], "nav.json")))
+
+    def test_missing_calendar_day_stops_before_nav_and_ai(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            strategy = json.load(file)
+            dataset = _build_mock_dataset(strategy)
+        missing_date = "20250303"
+        self.assertIn(missing_date, dataset["trade_calendar"])
+        dataset["prices"] = [
+            row for row in dataset["prices"] if row["trade_date"] != missing_date
+        ]
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "quant_agents.personal_run._load_real_dataset", return_value=dataset
+            ):
+                result = run_personal(
+                    input_path=example,
+                    mock=False,
+                    runs_root=directory,
+                    env_paths=[],
+                    load_env=False,
+                    ai_caller=lambda *_args: calls.append(True),
+                )
+        self.assertEqual(result["exit_code"], 2)
+        self.assertIn(missing_date, result["error"])
+        self.assertIn(missing_date, " ".join(result["diagnostics"]["data_gaps"]))
+        self.assertEqual(calls, [])
+        self.assertFalse(os.path.exists(os.path.join(result["run_dir"], "nav.json")))
+
+    def test_index_weight_query_failure_stops_before_nav_and_ai(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            strategy = json.load(file)
+            dataset = _build_mock_dataset(strategy)
+        dataset["request_log"].append(
+            {
+                "endpoint": "index_weight",
+                "params": {"start_date": "20250301", "end_date": "20250331"},
+                "rows": 0,
+                "error": "provider refused the snapshot query",
+            }
+        )
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            with patch(
+                "quant_agents.personal_run._load_real_dataset", return_value=dataset
+            ):
+                result = run_personal(
+                    input_path=example,
+                    mock=False,
+                    runs_root=directory,
+                    env_paths=[],
+                    load_env=False,
+                    ai_caller=lambda *_args: calls.append(True),
+                )
+        self.assertEqual(result["exit_code"], 2)
+        self.assertIn("index_weight", result["error"])
+        self.assertIn("index_weight", " ".join(result["diagnostics"]["data_gaps"]))
+        self.assertEqual(calls, [])
+        self.assertFalse(os.path.exists(os.path.join(result["run_dir"], "nav.json")))
+
+    def test_non_finite_budget_config_is_refused_before_the_call(self):
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            strategy = json.load(file)
+            dataset = _build_mock_dataset(strategy)
+        with tempfile.TemporaryDirectory() as directory:
+            for label, overrides in (
+                ("nan-daily", {"MAX_LLM_COST_USD_PER_RUN": "nan"}),
+                (
+                    "tiny-per-call",
+                    {
+                        "MAX_LLM_COST_USD_PER_RUN": "2",
+                        "MAX_LLM_COST_USD_PER_CALL": "0.00001",
+                    },
+                ),
+            ):
+                calls = []
+                with patch.dict(
+                    os.environ,
+                    {
+                        **overrides,
+                        "DEEPSEEK_API_KEY": "sk-test-key",
+                    },
+                ), patch(
+                    "quant_agents.personal_run._load_real_dataset",
+                    return_value=json.loads(json.dumps(dataset)),
+                ):
+                    result = run_personal(
+                        input_path=example,
+                        mock=False,
+                        runs_root=os.path.join(directory, label),
+                        env_paths=[],
+                        load_env=False,
+                        ai_caller=lambda *_args: calls.append(True),
+                    )
+                self.assertEqual(result["exit_code"], 2, label)
+                self.assertEqual(calls, [], label)
+                error = result["error"].lower()
+                self.assertTrue("finite" in error or "budget" in error, label)
+            with patch.dict(os.environ, {"MAX_LLM_COST_USD_PER_RUN": "nan"}):
+                with self.assertRaises(PersonalRunError):
+                    _write_ai_summary(
+                        directory,
+                        {},
+                        {},
+                        mock=False,
+                        budget_path=os.path.join(directory, "nan-budget.json"),
+                        ai_caller=lambda *_args: None,
+                        secrets=[],
+                    )
+            for bad in ("nan", "inf"):
+                with patch.dict(os.environ, {"MAX_LLM_COST_USD_PER_RUN": bad}):
+                    with self.assertRaises(PersonalRunError):
+                        _configured_daily_budget_usd()
+                with patch.dict(
+                    os.environ,
+                    {
+                        "MAX_LLM_COST_USD_PER_RUN": "2",
+                        "MAX_LLM_COST_USD_PER_CALL": bad,
+                    },
+                ):
+                    with self.assertRaises(PersonalRunError):
+                        _configured_call_limit_usd(2.0)
+            bad_ledger = os.path.join(directory, "nan-ledger.json")
+            with open(bad_ledger, "w", encoding="utf-8") as file:
+                json.dump(
+                    {
+                        "date": datetime.now().strftime("%Y-%m-%d"),
+                        "spent_usd": float("nan"),
+                    },
+                    file,
+                )
+            with self.assertRaises(PersonalRunError):
+                _budget_snapshot(bad_ledger)
 
     def test_personal_cli_lists_only_files_that_exist(self):
         example = os.path.join(

@@ -274,6 +274,106 @@ class PiRequestCapStubTests(unittest.TestCase):
         self.assertEqual(summary["status"], "completed")
         self.assertEqual(ledger["reserved_usd"], 0.0)
 
+    def test_invalid_budget_config_makes_no_provider_request(self):
+        CAPTURE.clear()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _StubHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        example = os.path.join(
+            os.path.dirname(os.path.dirname(__file__)),
+            "strategy_round.example.json",
+        )
+        with open(example, encoding="utf-8") as file:
+            dataset = personal_run._build_mock_dataset(json.load(file))
+        original_caller = personal_run._pi_risk_critique_caller
+
+        def seeded_caller(run_dir):
+            state = Path(run_dir, "pi_runtime")
+            state.mkdir(parents=True, exist_ok=True)
+            Path(state, "models.json").write_text(
+                json.dumps(
+                    {
+                        "providers": {
+                            "deepseek": {
+                                "baseUrl": f"http://127.0.0.1:{port}/v1",
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            return original_caller(run_dir)
+
+        cases = (
+            (
+                "tiny-per-call",
+                {
+                    "MAX_LLM_COST_USD_PER_RUN": "2",
+                    "MAX_LLM_COST_USD_PER_CALL": "0.00001",
+                },
+                None,
+            ),
+            (
+                "nan-daily",
+                {"MAX_LLM_COST_USD_PER_RUN": "nan"},
+                2.0,
+            ),
+        )
+        try:
+            with tempfile.TemporaryDirectory() as directory:
+                for name, overrides, spent in cases:
+                    CAPTURE.clear()
+                    budget_path = os.path.join(directory, name + ".json")
+                    if spent is not None:
+                        Path(budget_path).write_text(
+                            json.dumps(
+                                {
+                                    "schema_version": 2,
+                                    "date": __import__("datetime").datetime.now().strftime(
+                                        "%Y-%m-%d"
+                                    ),
+                                    "spent_usd": spent,
+                                    "reserved_usd": 0.0,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                    with patch.dict(
+                        os.environ,
+                        {
+                            **overrides,
+                            "DEEPSEEK_API_KEY": "sk-stub-key",
+                            "PI_TIMEOUT_SECONDS": "60",
+                        },
+                    ), patch.object(Config, "PI_CLI_PATH", PI_CLI), patch.object(
+                        Config, "PI_NODE_CLI", NODE
+                    ), patch.object(
+                        personal_run,
+                        "_load_real_dataset",
+                        side_effect=lambda _input: copy.deepcopy(dataset),
+                    ), patch.object(
+                        personal_run,
+                        "_pi_risk_critique_caller",
+                        side_effect=seeded_caller,
+                    ), patch.object(
+                        personal_run,
+                        "_default_budget_path",
+                        return_value=budget_path,
+                    ):
+                        result = personal_run.run_personal(
+                            example,
+                            mock=False,
+                            runs_root=os.path.join(directory, "runs-" + name),
+                            env_paths=[],
+                            load_env=False,
+                        )
+                    self.assertEqual(result["exit_code"], 2, name)
+                    self.assertEqual(CAPTURE, [], name)
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

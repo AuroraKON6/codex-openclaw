@@ -361,6 +361,7 @@ def _build_mock_dataset(input_data: dict[str, Any]) -> dict[str, Any]:
         "actual_end": in_window[-1],
         "expected_latest_trade_date": in_window[-1],
         "freshness_lag_trade_days": 0,
+        "trade_calendar": dates,
         "trade_date_count": len(in_window),
         "universe_size": universe,
         "selected_universe_size": universe,
@@ -457,14 +458,20 @@ def _critical_data_gaps(dataset: dict[str, Any]) -> list[str]:
     for endpoint, label in (
         ("adj_factor", "复权因子 adj_factor"),
         ("suspend_d", "停牌 suspend_d"),
+        ("index_weight", "成分快照 index_weight"),
+        ("daily", "日线 daily"),
+        ("trade_cal", "交易日历 trade_cal"),
     ):
         errors = _request_errors(dataset, endpoint)
         if not errors:
             continue
         detail = "; ".join(str(row.get("error")) for row in errors)
-        gaps.append(
-            f"{label} 查询失败（{detail}）。空记录表示查询失败，不是正常的空响应。"
+        note = (
+            "（带 error 的空记录是查询失败，不是正常的空响应）"
+            if endpoint == "suspend_d"
+            else ""
         )
+        gaps.append(f"{label} 查询失败（{detail}）。{note}")
     prices = [row for row in dataset.get("prices") or [] if isinstance(row, dict)]
     factors = [
         row for row in dataset.get("adjustment_factors") or [] if isinstance(row, dict)
@@ -509,6 +516,29 @@ def _critical_data_gaps(dataset: dict[str, Any]) -> list[str]:
     fetch_start = str(dataset.get("fetch_start") or dataset.get("requested_start") or "")
     requested_start = str(dataset.get("requested_start") or fetch_start)
     requested_end = str(dataset.get("requested_end") or "")
+    calendar = sorted(
+        {str(value) for value in dataset.get("trade_calendar") or [] if value}
+    )
+    if not calendar:
+        gaps.append("交易日历为空，无法核对预热和回测窗口的日线覆盖。")
+    elif price_dates:
+        coverage_start = fetch_start or price_dates[0]
+        coverage_end = price_dates[-1]
+        expected_dates = [
+            value for value in calendar if coverage_start <= value <= coverage_end
+        ]
+        price_date_set = set(price_dates)
+        missing_dates = [
+            value for value in expected_dates if value not in price_date_set
+        ]
+        if missing_dates:
+            shown = ", ".join(missing_dates[:8])
+            suffix = "" if len(missing_dates) <= 8 else " ..."
+            gaps.append(
+                "日线缺少交易日："
+                f"{shown}{suffix}（共 {len(missing_dates)} 个）。"
+                "全市场日线缺口会在净值中被静默跳过。"
+            )
     if not snapshots:
         gaps.append("点时成分快照为空，预热和样本内外都没有可生效的成分。")
     else:
@@ -926,7 +956,12 @@ def _write_ai_summary(
     usage_payload = model_result.get("usage")
     if _has_reported_usage(usage_payload):
         report = _usage_report(usage_payload)
-        actual: float | None = float(report.get("budget_cost_usd") or 0.0)
+        reported = float(report.get("budget_cost_usd") or 0.0)
+        # A non-finite provider charge is treated as unknown: the reservation
+        # is kept instead of writing an unreadable ledger amount.
+        actual: float | None = (
+            reported if math.isfinite(reported) and reported >= 0 else None
+        )
     else:
         report = {"total_tokens": 0, "budget_cost_usd": 0.0}
         actual = None
@@ -1051,20 +1086,37 @@ def _planned_call(
     contingency multiplier is part of both the reservation and the cap so the
     ledger and the request limit use the same envelope.
     """
-    contingency = max(1.0, float(Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER))
+    remaining = float(remaining_usd)
+    per_call = float(per_call_limit_usd)
+    if not math.isfinite(remaining) or not math.isfinite(per_call) or per_call <= 0:
+        raise PersonalRunError(
+            "personal LLM budget configuration is not a finite positive number; "
+            "the model call was refused"
+        )
+    contingency = float(Config.DEEPSEEK_BUDGET_CONTINGENCY_MULTIPLIER)
+    input_rate = float(Config.DEEPSEEK_INPUT_CACHE_MISS_USD_PER_M)
+    output_rate = float(Config.DEEPSEEK_OUTPUT_USD_PER_M)
+    if (
+        not math.isfinite(contingency)
+        or contingency < 1.0
+        or not math.isfinite(input_rate)
+        or input_rate <= 0
+        or not math.isfinite(output_rate)
+        or output_rate <= 0
+    ):
+        raise PersonalRunError(
+            "personal LLM pricing configuration is not finite and positive; "
+            "the model call was refused"
+        )
     input_tokens = 512 + (max(0, int(prompt_bytes)) + 1) // 2
-    input_cost = (
-        input_tokens
-        * float(Config.DEEPSEEK_INPUT_CACHE_MISS_USD_PER_M)
-        / 1_000_000
-    )
-    output_price = float(Config.DEEPSEEK_OUTPUT_USD_PER_M) / 1_000_000
-    call_budget = min(float(remaining_usd), float(per_call_limit_usd))
+    input_cost = input_tokens * input_rate / 1_000_000
+    output_price = output_rate / 1_000_000
+    call_budget = min(remaining, per_call)
     if call_budget <= 0:
         raise PersonalRunError(
             "personal daily LLM budget exhausted: "
-            f"remaining_usd={round(float(remaining_usd), 8)} "
-            f"per_call_limit_usd={per_call_limit_usd}. "
+            f"remaining_usd={round(remaining, 8)} "
+            f"per_call_limit_usd={per_call}. "
             "The Python backtest was kept; the model was not called.",
             spent_usd=None,
         )
@@ -1340,7 +1392,12 @@ def _write_json(path: str, payload: Any, secrets: list[str] | None = None) -> No
 
 def _configured_timeout_seconds() -> int:
     raw = os.environ.get("PI_TIMEOUT_SECONDS")
-    value = Config.PI_TIMEOUT_SECONDS if raw in (None, "") else int(raw)
+    try:
+        value = Config.PI_TIMEOUT_SECONDS if raw in (None, "") else int(raw)
+    except (TypeError, ValueError) as exc:
+        raise PersonalRunError(
+            "PI_TIMEOUT_SECONDS must be a positive integer"
+        ) from exc
     if value <= 0:
         raise PersonalRunError("PI_TIMEOUT_SECONDS must be positive")
     return value
@@ -1348,10 +1405,17 @@ def _configured_timeout_seconds() -> int:
 
 def _configured_daily_budget_usd() -> float:
     raw = os.environ.get("MAX_LLM_COST_USD_PER_RUN")
-    value = Config.MAX_LLM_COST_USD_PER_RUN if raw in (None, "") else float(raw)
-    if value <= 0:
-        raise PersonalRunError("MAX_LLM_COST_USD_PER_RUN must be positive")
-    return value
+    try:
+        value = Config.MAX_LLM_COST_USD_PER_RUN if raw in (None, "") else float(raw)
+    except (TypeError, ValueError) as exc:
+        raise PersonalRunError(
+            "MAX_LLM_COST_USD_PER_RUN must be a finite positive number"
+        ) from exc
+    if not math.isfinite(float(value)) or value <= 0:
+        raise PersonalRunError(
+            "MAX_LLM_COST_USD_PER_RUN must be a finite positive number"
+        )
+    return float(value)
 
 
 def _configured_call_limit_usd(daily_budget_usd: float) -> float:
@@ -1363,16 +1427,23 @@ def _configured_call_limit_usd(daily_budget_usd: float) -> float:
         value = float(raw)
     except (TypeError, ValueError) as exc:
         raise PersonalRunError(
-            "MAX_LLM_COST_USD_PER_CALL must be a positive number"
+            "MAX_LLM_COST_USD_PER_CALL must be a finite positive number"
         ) from exc
-    if value <= 0:
-        raise PersonalRunError("MAX_LLM_COST_USD_PER_CALL must be a positive number")
+    if not math.isfinite(value) or value <= 0:
+        raise PersonalRunError(
+            "MAX_LLM_COST_USD_PER_CALL must be a finite positive number"
+        )
     return min(value, float(daily_budget_usd))
 
 
 def _configured_token_cap() -> int:
     raw = os.environ.get("MAX_LLM_TOTAL_TOKENS_PER_RUN")
-    value = Config.MAX_LLM_TOTAL_TOKENS_PER_RUN if raw in (None, "") else int(raw)
+    try:
+        value = Config.MAX_LLM_TOTAL_TOKENS_PER_RUN if raw in (None, "") else int(raw)
+    except (TypeError, ValueError) as exc:
+        raise PersonalRunError(
+            "MAX_LLM_TOTAL_TOKENS_PER_RUN must be a positive integer"
+        ) from exc
     if value <= 0:
         raise PersonalRunError("MAX_LLM_TOTAL_TOKENS_PER_RUN must be positive")
     return value
@@ -1473,26 +1544,50 @@ def _budget_state(path: str) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("date") != today:
         return empty
     try:
-        return {
-            "schema_version": 2,
-            "date": today,
-            "spent_usd": float(payload.get("spent_usd", 0.0)),
-            "reserved_usd": float(payload.get("reserved_usd", 0.0)),
-        }
+        spent = float(payload.get("spent_usd", 0.0))
+        reserved = float(payload.get("reserved_usd", 0.0))
     except (TypeError, ValueError) as exc:
         raise PersonalRunError(
             "personal daily LLM budget ledger is unreadable; the model call was refused"
         ) from exc
+    if (
+        not math.isfinite(spent)
+        or not math.isfinite(reserved)
+        or spent < 0
+        or reserved < 0
+    ):
+        raise PersonalRunError(
+            "personal daily LLM budget ledger has a non-finite amount; "
+            "the model call was refused"
+        )
+    return {
+        "schema_version": 2,
+        "date": today,
+        "spent_usd": spent,
+        "reserved_usd": reserved,
+    }
 
 
 def _store_budget(path: str, state: dict[str, Any]) -> None:
+    spent = float(state["spent_usd"])
+    reserved = float(state["reserved_usd"])
+    if (
+        not math.isfinite(spent)
+        or not math.isfinite(reserved)
+        or spent < 0
+        or reserved < 0
+    ):
+        raise PersonalRunError(
+            "personal daily LLM budget ledger amount is not finite; "
+            "the model call was refused"
+        )
     write_json_atomic(
         path,
         {
             "schema_version": 2,
             "date": state["date"],
-            "spent_usd": round(float(state["spent_usd"]), 8),
-            "reserved_usd": round(float(state["reserved_usd"]), 8),
+            "spent_usd": round(spent, 8),
+            "reserved_usd": round(reserved, 8),
         },
     )
 
@@ -1510,22 +1605,34 @@ def _budget_snapshot(path: str) -> dict[str, float]:
 
 def _reserve_call_budget(path: str, maximum_cost: float, limit: float) -> float:
     """Hold the maximum cost of one call, or refuse before the call is sent."""
+    maximum = float(maximum_cost)
+    daily_limit = float(limit)
+    if (
+        not math.isfinite(maximum)
+        or maximum <= 0
+        or not math.isfinite(daily_limit)
+        or daily_limit <= 0
+    ):
+        raise PersonalRunError(
+            "personal LLM budget configuration is not a finite positive number; "
+            "the model call was refused"
+        )
 
     def mutate() -> float:
         state = _budget_state(path)
         spent = float(state["spent_usd"])
         reserved = float(state["reserved_usd"])
-        remaining = limit - spent - reserved
-        if remaining + 1e-9 < float(maximum_cost):
+        remaining = daily_limit - spent - reserved
+        if remaining + 1e-9 < maximum:
             raise PersonalRunError(
                 "personal daily LLM budget exhausted: "
                 f"spent_usd={round(spent, 8)} reserved_usd={round(reserved, 8)} "
                 f"remaining_usd={round(remaining, 8)} "
-                f"maximum_call_usd={maximum_cost} limit_usd={limit}. "
+                f"maximum_call_usd={maximum} limit_usd={daily_limit}. "
                 "The Python backtest was kept; the model was not called.",
                 spent_usd=round(spent, 8),
             )
-        state["reserved_usd"] = round(reserved + float(maximum_cost), 8)
+        state["reserved_usd"] = round(reserved + maximum, 8)
         _store_budget(path, state)
         return round(spent, 8)
 
@@ -1544,12 +1651,18 @@ def _reserve_planned_call(
     time, so the request limit and the ledger cannot drift apart. A refusal
     happens before any provider request.
     """
+    daily_limit = float(limit)
+    if not math.isfinite(daily_limit) or daily_limit <= 0:
+        raise PersonalRunError(
+            "personal LLM budget configuration is not a finite positive number; "
+            "the model call was refused"
+        )
 
     def mutate() -> dict[str, Any]:
         state = _budget_state(path)
         spent = float(state["spent_usd"])
         reserved = float(state["reserved_usd"])
-        remaining = float(limit) - spent - reserved
+        remaining = daily_limit - spent - reserved
         try:
             plan = _planned_call(prompt_bytes, remaining, per_call_limit)
         except PersonalRunError as exc:
@@ -1578,23 +1691,32 @@ def _settle_call_budget(
     breach into a failed run. An unknown charge keeps the reservation held so a
     retry cannot spend that headroom again.
     """
+    reserved = float(reserved_amount)
+    if not math.isfinite(reserved) or reserved < 0:
+        raise PersonalRunError(
+            "personal LLM reservation is not finite; the model call was refused"
+        )
+    amount = None if actual is None else float(actual)
+    if amount is not None and (not math.isfinite(amount) or amount < 0):
+        # A non-finite provider charge is not a usable settlement; keep the
+        # reservation held rather than corrupting the ledger.
+        amount = None
 
     def mutate() -> dict[str, Any]:
         state = _budget_state(path)
         held = float(state["reserved_usd"])
-        released = min(held, float(reserved_amount))
+        released = min(held, reserved)
         state["reserved_usd"] = round(held - released, 8)
-        if actual is None:
+        if amount is None:
             state["reserved_usd"] = round(state["reserved_usd"] + released, 8)
             reconciled = False
             within_reservation = None
         else:
             # A known provider charge is recorded even when it exceeds the
             # amount reserved up front. An unknown charge keeps the reservation.
-            amount = max(float(actual), 0.0)
             state["spent_usd"] = round(float(state["spent_usd"]) + amount, 8)
             reconciled = True
-            within_reservation = amount <= float(reserved_amount) + 1e-9
+            within_reservation = amount <= reserved + 1e-9
         _store_budget(path, state)
         return {
             "spent_usd": round(float(state["spent_usd"]), 8),
